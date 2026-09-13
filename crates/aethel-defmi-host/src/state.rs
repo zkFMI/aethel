@@ -3,8 +3,9 @@
 use std::ops::{Deref, DerefMut};
 
 use aethel_core::AethelBook;
-use defmi_avalanche_vm::state::State as LedgerState;
+use aethel_dekyx::DeKyxQualification;
 use defmi::facility::QuorumAuthorizer;
+use defmi_avalanche_vm::state::State as LedgerState;
 use serde::{de::DeserializeOwned, Serialize};
 
 pub use defmi_avalanche_vm::state::{
@@ -17,12 +18,15 @@ pub use crate::clearing_state::ClearingState;
 
 const BOOK: &str = "aethel.book.v1";
 const CLEARING: &str = "aethel.clearing.v1";
+const DEKYX: &str = "aethel.dekyx.v1";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct State {
     ledger: LedgerState,
     pub aethel: AethelBook,
     pub deccp: Option<ClearingState>,
+    /// DeKYX issuer directory and status lists: the qualification port's state.
+    pub dekyx: DeKyxQualification,
 }
 
 impl Deref for State {
@@ -58,13 +62,14 @@ impl State {
         if ledger
             .application_states
             .keys()
-            .any(|key| key != BOOK && key != CLEARING)
+            .any(|key| key != BOOK && key != CLEARING && key != DEKYX)
         {
             return Err("Aethel host cannot validate an unknown application namespace".into());
         }
         let state = Self {
             aethel: read(&ledger, BOOK)?.unwrap_or_default(),
             deccp: read(&ledger, CLEARING)?,
+            dekyx: read(&ledger, DEKYX)?.unwrap_or_default(),
             ledger,
         };
         state.validate()?;
@@ -79,6 +84,13 @@ impl State {
         self.validate()?;
         self.ledger.application_states.remove(BOOK);
         self.ledger.application_states.remove(CLEARING);
+        self.ledger.application_states.remove(DEKYX);
+        if !self.dekyx.is_empty() {
+            self.ledger.application_states.insert(
+                DEKYX.into(),
+                serde_json::to_vec(&self.dekyx).map_err(|error| error.to_string())?,
+            );
+        }
         if !self.aethel.is_empty() {
             self.ledger.application_states.insert(
                 BOOK.into(),
@@ -104,6 +116,24 @@ impl State {
                 .map_err(|error| error.to_string())?;
         }
         Ok(())
+    }
+
+    /// Disjoint borrows: the ledger the rail reads, the book the execution
+    /// mutates, and the two adapter states beside it.
+    pub fn split(
+        &mut self,
+    ) -> (
+        &LedgerState,
+        &mut AethelBook,
+        &mut Option<ClearingState>,
+        &mut DeKyxQualification,
+    ) {
+        (
+            &self.ledger,
+            &mut self.aethel,
+            &mut self.deccp,
+            &mut self.dekyx,
+        )
     }
 
     pub fn root(&self) -> [u8; 32] {

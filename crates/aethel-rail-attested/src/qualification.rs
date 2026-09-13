@@ -14,9 +14,8 @@ use thiserror::Error;
 
 use aethel_core::QualificationPort;
 use aethel_types::{
-    digest, id_key, is_verifying_key, valid_time, valid_window, verify_key_signature,
-    Commitment, Identifier, Qualification, QualificationRequest, SubjectBinding, SubjectKind,
-    ZERO,
+    digest, id_key, is_verifying_key, valid_time, valid_window, verify_key_signature, Commitment,
+    Identifier, Qualification, QualificationRequest, SubjectBinding, SubjectKind, ZERO,
 };
 
 const ISSUER_KEY_DOMAIN: &[u8] = b"AETHEL:QUALIFICATION:ATTESTED:ISSUER-KEY:v1";
@@ -146,7 +145,10 @@ impl QualificationAttestation {
     }
 
     /// Signs the attestation with the issuer's key for `key_epoch`.
-    pub fn sign(&mut self, key: &ed25519_dalek::SigningKey) -> Result<Commitment, QualificationError> {
+    pub fn sign(
+        &mut self,
+        key: &ed25519_dalek::SigningKey,
+    ) -> Result<Commitment, QualificationError> {
         use ed25519_dalek::Signer;
         let statement = self.statement()?;
         self.signature = key.sign(&statement).to_bytes().to_vec();
@@ -169,11 +171,13 @@ impl AttestedQualification {
     }
 
     pub fn issuer(&self, issuer_provider_id: &Identifier, key_epoch: u64) -> Option<&IssuerKey> {
-        self.issuers
-            .get(&Self::key(issuer_provider_id, key_epoch))
+        self.issuers.get(&Self::key(issuer_provider_id, key_epoch))
     }
 
-    pub fn register(&mut self, request: RegisterIssuerKey) -> Result<Commitment, QualificationError> {
+    pub fn register(
+        &mut self,
+        request: RegisterIssuerKey,
+    ) -> Result<Commitment, QualificationError> {
         let statement = request.statement()?;
         let key = Self::key(&request.key.issuer_provider_id, request.key.key_epoch);
         if self.issuers.contains_key(&key)

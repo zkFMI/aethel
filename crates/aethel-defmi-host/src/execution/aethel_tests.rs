@@ -1,16 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use aethel_core::dekyx_core::{
+use aethel_core::{
+    ConfidentialArtifact, CreditDecision, DefaultAttestation, GuaranteeAuthority, GuaranteeBacking,
+    GuaranteeClaim, GuaranteeCommitment, GuaranteeRelease, GuaranteeStatus, LossLayer,
+    ProviderCapability, ProviderDefinition, ProviderStatus, ReceivableIssuance, ReceivableSeries,
+    ReceivableStatus, RegisterProvider, RegisterSeries, RegisterStream, SeriesPolicy,
+    SettlementEvidence, StreamState, StreamStatus, StreamTransition,
+};
+use aethel_dekyx::{presentation_context, PublishCredentialStatus, RegisterCredentialIssuer};
+use dekyx_core::{
     AnonymousPresentation, Credential, CredentialIssuer, CredentialRequest, CredentialWitness,
     IssuerDefinition, IssuerStatus, Qualification, SubjectKind,
 };
-use aethel_core::{
-    ConfidentialArtifact, CreditDecision, DefaultAttestation, GuaranteeClaim, GuaranteeCommitment,
-    GuaranteeRelease, GuaranteeStatus, LossLayer, ProviderCapability, ProviderDefinition,
-    ProviderStatus, PublishCredentialStatus, ReceivableIssuance, ReceivableSeries,
-    ReceivableStatus, RegisterCredentialIssuer, RegisterProvider, RegisterSeries, RegisterStream,
-    SeriesPolicy, StreamState, StreamStatus, StreamTransition,
-};
+
+use crate::rail::defmi_rail_id;
 use aethel_provider_sdk::{test_support as provider_fixture, SignedArtifact};
 use aethel_zkpi::{
     deal_quorum, frost,
@@ -256,7 +259,12 @@ fn dekyx_presentation(
     AnonymousPresentation::create(
         credential.clone(),
         witness,
-        state.aethel.presentation_context(artifact).unwrap(),
+        presentation_context(
+            &state
+                .aethel
+                .qualification_request(artifact, id(212))
+                .unwrap(),
+        ),
         std::slice::from_ref(qualification),
         &mut OsRng,
     )
@@ -268,7 +276,7 @@ fn credit_backing(decision: &CreditDecision) -> [u8; 32] {
     hash.update(b"AETHEL:CREDIT-BACKING:v1");
     hash.update(decision.model_digest);
     hash.update(decision.policy_digest);
-    hash.update(decision.relation_proof_digest);
+    hash.update(decision.proof_digest.unwrap_or([0; 32]));
     hash.finalize().into()
 }
 
@@ -532,7 +540,7 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
             public_key: quote_signer.verifying_key().to_bytes(),
             artifact_key: provider_fixture::key_record(&quote_signer, id(6), 1),
             policy_registry_digest: id(32),
-            defmi_guarantor_id: None,
+            guarantee_authority: None,
             valid_from: 1,
             valid_until: 900,
             sequence: 0,
@@ -556,6 +564,7 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
         attestor_provider_id: id(31),
         state: StreamState {
             stream_id: id(34),
+            kind_digest: id(44),
             payer_commitment: id(35),
             payee_commitment: id(36),
             settlement_asset_id: id(20),
@@ -571,7 +580,7 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
             status: StreamStatus::Active,
         },
         source_evidence_digest: id(42),
-        relation_proof_digest: id(43),
+        proof_digest: Some(id(43)),
         signature: Vec::new(),
     };
     sign_provider_artifact(&state, &mut stream, &quote_signer);
@@ -599,12 +608,13 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
                 requires_guarantee: true,
                 requires_funding_reservation: false,
                 requires_confidential_subject: true,
-                subject_kind: SubjectKind::LegalEntity,
-                required_qualifications: vec![Qualification {
+                subject_kind: aethel_core::SubjectKind::LegalEntity,
+                required_qualifications: vec![aethel_core::Qualification {
                     namespace: "jp.kyb".into(),
                     predicate_digest: id(218),
                 }],
                 accepted_issuer_namespace_digest: Some(id(215)),
+                accepted_stream_kind: None,
                 allow_secondary_transfer: true,
                 eligibility_policy_digest: id(47),
                 claim_policy_digest: id(48),
@@ -654,7 +664,10 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
             public_key: quote_signer.verifying_key().to_bytes(),
             artifact_key: provider_fixture::key_record(&quote_signer, id(6), 1),
             policy_registry_digest: id(81),
-            defmi_guarantor_id: Some(id(80)),
+            guarantee_authority: Some(GuaranteeAuthority {
+                rail_id: defmi_rail_id(),
+                authority_id: id(80),
+            }),
             valid_from: 1,
             valid_until: 900,
             sequence: 0,
@@ -687,7 +700,7 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
             public_key: credential_issuer_signer.verifying_key().to_bytes(),
             artifact_key: provider_fixture::key_record(&credential_issuer_signer, id(201), 1),
             policy_registry_digest: id(213),
-            defmi_guarantor_id: None,
+            guarantee_authority: None,
             valid_from: 1,
             valid_until: 900,
             sequence: 0,
@@ -768,11 +781,7 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
         23,
     )
     .unwrap();
-    assert!(state
-        .aethel
-        .credential_issuers
-        .status_list(&id(212), 1)
-        .is_some());
+    assert!(state.dekyx.directory.status_list(&id(212), 1).is_some());
 
     let kyb = Qualification {
         namespace: "jp.kyb".into(),
@@ -1227,7 +1236,7 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
         model_digest: id(182),
         policy_digest: id(47),
         decision_terms_commitment: current_stream.eligible_commitment,
-        relation_proof_digest: id(183),
+        proof_digest: Some(id(183)),
         valid_until: 800,
         nonce: id(184),
         signature: Vec::new(),
@@ -1288,13 +1297,16 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
         stream_state_version: current_stream.version,
         stream_state_root: current_stream.root().unwrap(),
         credit_decision_id: Some(id(181)),
-        defmi_facility_id: id(84),
-        defmi_hold_id: id(85),
+        backing: GuaranteeBacking {
+            rail_id: defmi_rail_id(),
+            facility_id: id(84),
+            hold_id: id(85),
+        },
         coverage_commitment: face_commitment.compress().to_bytes(),
         loss_layer: LossLayer::FirstLoss,
         guarantee_terms_digest: id(88),
         claim_policy_digest: id(48),
-        relation_proof_digest: id(89),
+        proof_digest: Some(id(89)),
         valid_until: 800,
         nonce: id(90),
         signature: Vec::new(),
@@ -1392,7 +1404,10 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
     let mut second_guarantee = GuaranteeCommitment {
         operation_id: id(133),
         guarantee_id: id(130),
-        defmi_hold_id: id(131),
+        backing: GuaranteeBacking {
+            hold_id: id(131),
+            ..guarantee.backing
+        },
         nonce: id(132),
         signature: Vec::new(),
         ..guarantee.clone()
@@ -1423,8 +1438,12 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
         operation_id: id(135),
         guarantee_id: id(130),
         provider_id: id(83),
-        defmi_settlement_digest: id(134),
-        relation_proof_digest: id(136),
+        evidence: SettlementEvidence {
+            rail_id: defmi_rail_id(),
+            instruction_digest: id(134),
+            settlement_digest: id(134),
+            proof_digest: Some(id(136)),
+        },
         released_at: 25,
         signature: Vec::new(),
     };
@@ -1536,7 +1555,7 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
         issuance_id: id(54),
         request_id: id(53),
         series_id: id(45),
-        note_id: note.note_id,
+        receivable_reference: note.note_id,
         owner_commitment: owner_handle.compress().to_bytes(),
         face_value_commitment: face_commitment.compress().to_bytes(),
         before_stream_state_version: before_stream.version,
@@ -1546,8 +1565,12 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
         credit_decision_id: Some(id(181)),
         guarantee_id: Some(id(87)),
         funding_quote_id: None,
-        relation_proof_digest,
-        zkpi_digest: Sha256::digest(&zkpi).into(),
+        evidence: SettlementEvidence {
+            rail_id: defmi_rail_id(),
+            instruction_digest: Sha256::digest(&zkpi).into(),
+            settlement_digest: Sha256::digest(&zkpi).into(),
+            proof_digest: Some(relation_proof_digest),
+        },
         issued_at: 25,
     };
     apply_receivable_request(&mut state, &authorizer, &signers, &issuance, &zkpi, 25).unwrap();
@@ -1561,7 +1584,7 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
             public_key: quote_signer.verifying_key().to_bytes(),
             artifact_key: provider_fixture::key_record(&quote_signer, id(6), 1),
             policy_registry_digest: id(97),
-            defmi_guarantor_id: None,
+            guarantee_authority: None,
             valid_from: 1,
             valid_until: 900,
             sequence: 0,
@@ -1592,7 +1615,7 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
         before_state_root: current_stream.root().unwrap(),
         after_state: defaulted_stream,
         source_evidence_digest: id(99),
-        relation_proof_digest: id(100),
+        proof_digest: Some(id(100)),
         signature: Vec::new(),
     };
     sign_provider_artifact(&state, &mut stream_transition, &quote_signer);
@@ -1790,9 +1813,12 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
         default_attestation_id: id(103),
         claim_amount_commitment: face_commitment.compress().to_bytes(),
         recovery_recipient_commitment: owner_handle.compress().to_bytes(),
-        defmi_settlement_digest: settlement_digest,
-        relation_proof_digest: claim_relation_proof_digest,
-        zkpi_digest: Sha256::digest(&claim_zkpi).into(),
+        evidence: SettlementEvidence {
+            rail_id: defmi_rail_id(),
+            instruction_digest: Sha256::digest(&claim_zkpi).into(),
+            settlement_digest,
+            proof_digest: Some(claim_relation_proof_digest),
+        },
         claimed_at: 28,
     };
     apply_claim_request(&mut state, &authorizer, &signers, &claim, &claim_zkpi, 28).unwrap();

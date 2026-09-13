@@ -36,7 +36,12 @@ impl SettlementEvidence {
     /// Shape only: a rail, an instruction and a settlement are always named;
     /// a proof, when present, is not the zero digest.
     pub fn is_well_formed(&self) -> bool {
-        ![self.rail_id, self.instruction_digest, self.settlement_digest].contains(&ZERO)
+        ![
+            self.rail_id,
+            self.instruction_digest,
+            self.settlement_digest,
+        ]
+        .contains(&ZERO)
             && self.proof_digest != Some(ZERO)
     }
 }
@@ -112,7 +117,10 @@ mod tests {
         .is_well_formed());
         let encoded = serde_json::to_string(&good).unwrap();
         assert!(!encoded.contains("proofDigest"));
-        assert_eq!(serde_json::from_str::<SettlementEvidence>(&encoded).unwrap(), good);
+        assert_eq!(
+            serde_json::from_str::<SettlementEvidence>(&encoded).unwrap(),
+            good
+        );
     }
 
     #[test]

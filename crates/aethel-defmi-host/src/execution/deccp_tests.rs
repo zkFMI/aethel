@@ -10,11 +10,11 @@ use aethel_core::{
     ProviderCapability, ProviderDefinition, ProviderStatus, RegisterProvider, RegisterStream,
     RotateProviderKey, SetProviderStatus, StreamState, StreamStatus, StreamTransition,
 };
-use ed25519_dalek::{Signer, SigningKey};
 use defmi::{
     facility::QuorumAuthorizer,
     participant::{EntityApproval, KeyPurpose, PurposeKey, RotateParticipantKey},
 };
+use ed25519_dalek::{Signer, SigningKey};
 
 use super::aethel_tests::sign_provider_artifact;
 use super::aethel_tests::{apply_request, base_state, committee, id, purpose_key};
@@ -24,6 +24,7 @@ use aethel_provider_sdk::test_support as provider_fixture;
 fn initial_stream() -> StreamState {
     StreamState {
         stream_id: id(34),
+        kind_digest: id(44),
         payer_commitment: id(35),
         payee_commitment: id(36),
         settlement_asset_id: id(20),
@@ -57,7 +58,7 @@ fn signed_transition(
         before_state_root: current.root().unwrap(),
         after_state: next,
         source_evidence_digest: id(42),
-        relation_proof_digest: id(43),
+        proof_digest: Some(id(43)),
         signature: Vec::new(),
     };
     sign_provider_artifact(state, &mut transition, signer);
@@ -116,7 +117,7 @@ fn provider_key_rotation_follows_the_participant_registry_and_keeps_recorded_art
             public_key: quote_signer.verifying_key().to_bytes(),
             artifact_key: provider_fixture::key_record(&quote_signer, id(6), 1),
             policy_registry_digest: id(32),
-            defmi_guarantor_id: None,
+            guarantee_authority: None,
             valid_from: 1,
             valid_until: 900,
             sequence: 0,
@@ -139,7 +140,7 @@ fn provider_key_rotation_follows_the_participant_registry_and_keeps_recorded_art
         attestor_provider_id: id(31),
         state: initial_stream(),
         source_evidence_digest: id(42),
-        relation_proof_digest: id(43),
+        proof_digest: Some(id(43)),
         signature: Vec::new(),
     };
     sign_provider_artifact(&state, &mut stream, &quote_signer);

@@ -7,10 +7,13 @@ publish = false
 description = "Aethel-owned application runtime for the generic DeFMI consensus host"
 
 [dependencies]
+aethel-types.workspace = true
 aethel-core.workspace = true
 aethel-deccp = { path = "../aethel-deccp" }
+aethel-dekyx = { path = "../aethel-dekyx" }
 aethel-zkpi = { path = "../aethel-zkpi" }
 deccp-core.workspace = true
+dekyx-core.workspace = true
 defmi-avalanche-vm.workspace = true
 defmi.workspace = true
 zkfmi-zk.workspace = true

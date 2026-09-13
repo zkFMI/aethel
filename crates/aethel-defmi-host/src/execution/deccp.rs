@@ -8,13 +8,7 @@
 //! subject line, never a legal entity. This module is the port layer between
 //! the three; the semantic rules live in `deccp-core` and `deccp-aethel`.
 
-use aethel_core::{
-    dekyx_core::{
-        AnonymousPresentation, EligibilityProvider, EligibilityRequirement, PresentationContext,
-        SubjectKind,
-    },
-    ProviderCapability,
-};
+use aethel_core::ProviderCapability;
 use deccp_core::{
     confidential_guarantee_facility_approval_digest, AuthoritySet, CcpCapitalization, ClearingBook,
     CollateralLot, ConfidentialGuaranteeClaimRequest, ConfidentialGuaranteeFacility,
@@ -24,6 +18,10 @@ use deccp_core::{
     QuorumApproval as DeccpQuorumApproval, VerifiedAdmission, ZERO,
 };
 use defmi::facility::QuorumAuthorizer;
+use dekyx_core::{
+    AnonymousPresentation, EligibilityProvider, EligibilityRequirement, PresentationContext,
+    SubjectKind,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -347,7 +345,7 @@ impl EligibilityPort for DeKyxAdmissionPort<'_> {
                 "DeKYX issuer is not vouched for by an active credential-issuer provider".into(),
             );
         }
-        let directory = &self.state.aethel.credential_issuers;
+        let directory = &self.state.dekyx.directory;
         let issuer = directory
             .issuer(&credential.issuer_id, credential.issuer_key_epoch)
             .map_err(|error| error.to_string())?;
@@ -442,8 +440,10 @@ impl VmDefmiPort<'_> {
             .aethel
             .provider(&facility.guarantor_id)
             .map_err(|error| error.to_string())?;
-        if provider.defmi_guarantor_id != Some(record.guarantor_id)
-            || facility.facility_id != facility.defmi_facility_id
+        if provider.guarantee_authority.is_none_or(|authority| {
+            authority.rail_id != crate::rail::defmi_rail_id()
+                || authority.authority_id != record.guarantor_id
+        }) || facility.facility_id != facility.defmi_facility_id
             || record.rail_asset_id != facility.settlement_asset_id
             || record.cap_commitment != facility.capacity_commitment
             || record.beneficiary_commitment != facility.beneficiary_subject_line_id

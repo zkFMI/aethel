@@ -12,9 +12,9 @@ use aethel_core::{
     AethelBook, AethelError, ClaimContext, ConfidentialArtifact, CreditDecision,
     FundingBackingContext, GuaranteeAuthority, GuaranteeBacking, GuaranteeBackingContext,
     GuaranteeCommitment, GuaranteeStatus, IssuanceContext, LossLayer, ProviderCapability,
-    ProviderDefinition, ProviderStatus, Qualification, RailId, ReceivableSeries,
-    ReceivableStatus, RegisterProvider, RegisterSeries, RegisterStream, ReleaseContext,
-    SeriesPolicy, SettlementRail, StreamState, StreamStatus, SubjectKind,
+    ProviderDefinition, ProviderStatus, Qualification, RailId, ReceivableSeries, ReceivableStatus,
+    RegisterProvider, RegisterSeries, RegisterStream, ReleaseContext, SeriesPolicy, SettlementRail,
+    StreamState, StreamStatus, SubjectKind,
 };
 use aethel_dekyx::{
     presentation_context, qualification_to_dekyx, DeKyxPortError, DeKyxQualification,
@@ -69,7 +69,10 @@ impl SettlementRail for OneHoldRail {
         RAIL
     }
 
-    fn verify_guarantee_backing(&self, context: &GuaranteeBackingContext<'_>) -> Result<(), Refused> {
+    fn verify_guarantee_backing(
+        &self,
+        context: &GuaranteeBackingContext<'_>,
+    ) -> Result<(), Refused> {
         (context.guarantee.backing.facility_id == id(62))
             .then_some(())
             .ok_or(Refused)
@@ -327,7 +330,12 @@ fn signed_guarantee(
 /// Attestor 1, assessor 2, guarantor 3, credential-issuer provider 4 (key
 /// `signer(104)`), one stream, one confidential series, and a DeKYX port with
 /// issuer key `signer(140)` at epoch 1 and no status list yet.
-fn confidential_fixture() -> (AethelBook, DeKyxQualification, IssuerDefinition, CredentialIssuer) {
+fn confidential_fixture() -> (
+    AethelBook,
+    DeKyxQualification,
+    IssuerDefinition,
+    CredentialIssuer,
+) {
     let attestor = signer(101);
     let assessor = signer(102);
     let guarantor = signer(103);
@@ -422,7 +430,8 @@ fn confidential_series_links_credit_and_guarantee_to_one_dekyx_line() {
     let rail = OneHoldRail;
     let assessor = signer(102);
     let guarantor = signer(103);
-    let witness = CredentialWitness::random(vec![qualification_to_dekyx(&kyb())], &mut OsRng).unwrap();
+    let witness =
+        CredentialWitness::random(vec![qualification_to_dekyx(&kyb())], &mut OsRng).unwrap();
     let credential = credential_for(&issuer, &definition, &witness, 150, 50);
     let decision = signed_decision(&book, &assessor, 51, 52, 50, 57);
 
@@ -460,13 +469,25 @@ fn confidential_series_links_credit_and_guarantee_to_one_dekyx_line() {
         ConfidentialArtifact::CreditDecision(&decision),
     );
     assert_eq!(
-        book.record_confidential_credit_decision(&port, id(2), &self_presentation, decision.clone(), 45),
+        book.record_confidential_credit_decision(
+            &port,
+            id(2),
+            &self_presentation,
+            decision.clone(),
+            45
+        ),
         Err(AethelError::MissingProviderCapability)
     );
     // Claiming the issuer provider for a credential another issuer signed is
     // refused by DeKYX.
     assert!(matches!(
-        book.record_confidential_credit_decision(&port, id(4), &self_presentation, decision.clone(), 45),
+        book.record_confidential_credit_decision(
+            &port,
+            id(4),
+            &self_presentation,
+            decision.clone(),
+            45
+        ),
         Err(AethelError::Qualification(_))
     ));
 
@@ -486,7 +507,14 @@ fn confidential_series_links_credit_and_guarantee_to_one_dekyx_line() {
     // bound to the decision and a tampered transcript fails the proof.
     let guarantee = signed_guarantee(&book, &guarantor, 60, 61, 50, 52, 63, 67);
     assert_eq!(
-        book.record_confidential_guarantee(&port, &rail, id(4), &presentation, guarantee.clone(), 46),
+        book.record_confidential_guarantee(
+            &port,
+            &rail,
+            id(4),
+            &presentation,
+            guarantee.clone(),
+            46
+        ),
         Err(AethelError::Qualification(
             DeKyxError::RequirementMismatch.to_string()
         ))
@@ -521,7 +549,8 @@ fn confidential_series_links_credit_and_guarantee_to_one_dekyx_line() {
     assert_ne!(before.root().unwrap(), book.root().unwrap());
 
     // Book and DeKYX state each round-trip through their persisted forms.
-    let reloaded: AethelBook = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+    let reloaded: AethelBook =
+        serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
     assert_eq!(reloaded, book);
     reloaded.validate().unwrap();
     let reloaded: DeKyxQualification =
@@ -538,7 +567,8 @@ fn revocation_and_key_rotation_govern_new_artifacts_on_a_line() {
     let issuer_provider = signer(104);
     port.publish_credential_status(status_publication(141, &issuer, 1, vec![]), 42)
         .unwrap();
-    let witness = CredentialWitness::random(vec![qualification_to_dekyx(&kyb())], &mut OsRng).unwrap();
+    let witness =
+        CredentialWitness::random(vec![qualification_to_dekyx(&kyb())], &mut OsRng).unwrap();
     let credential = credential_for(&issuer, &definition, &witness, 150, 50);
     let decision = signed_decision(&book, &assessor, 51, 52, 50, 57);
     let presentation = present(
@@ -565,7 +595,14 @@ fn revocation_and_key_rotation_govern_new_artifacts_on_a_line() {
         ConfidentialArtifact::Guarantee(&guarantee),
     );
     assert_eq!(
-        book.record_confidential_guarantee(&port, &rail, id(4), &revoked_presentation, guarantee.clone(), 46),
+        book.record_confidential_guarantee(
+            &port,
+            &rail,
+            id(4),
+            &revoked_presentation,
+            guarantee.clone(),
+            46
+        ),
         Err(AethelError::Qualification(
             DeKyxError::RevokedCredential.to_string()
         ))
@@ -579,7 +616,9 @@ fn revocation_and_key_rotation_govern_new_artifacts_on_a_line() {
     let impostor = credential_issuer(&dekyx_definition(4, &signer(143), 1), &signer(143));
     assert_eq!(
         port.publish_credential_status(status_publication(144, &impostor, 3, vec![]), 46),
-        Err(DeKyxPortError::DeKyx(DeKyxError::InvalidStatusListSignature))
+        Err(DeKyxPortError::DeKyx(
+            DeKyxError::InvalidStatusListSignature
+        ))
     );
 
     // Key rotation must come from the vouching provider and must say what
@@ -641,7 +680,13 @@ fn revocation_and_key_rotation_govern_new_artifacts_on_a_line() {
         ConfidentialArtifact::CreditDecision(&second_decision),
     );
     assert_eq!(
-        book.record_confidential_credit_decision(&port, id(4), &retired_presentation, second_decision, 48),
+        book.record_confidential_credit_decision(
+            &port,
+            id(4),
+            &retired_presentation,
+            second_decision,
+            48
+        ),
         Err(AethelError::Qualification(
             DeKyxError::IssuerNotAuthorized.to_string()
         ))
@@ -655,7 +700,8 @@ fn one_subject_in_two_request_scopes_yields_unlinked_lines() {
     let assessor = signer(102);
     port.publish_credential_status(status_publication(141, &issuer, 1, vec![]), 42)
         .unwrap();
-    let witness = CredentialWitness::random(vec![qualification_to_dekyx(&kyb())], &mut OsRng).unwrap();
+    let witness =
+        CredentialWitness::random(vec![qualification_to_dekyx(&kyb())], &mut OsRng).unwrap();
     let other_scope_witness = witness.rerandomize(&mut OsRng);
     let first = credential_for(&issuer, &definition, &witness, 150, 50);
     let second = credential_for(&issuer, &definition, &other_scope_witness, 151, 122);
@@ -672,7 +718,10 @@ fn one_subject_in_two_request_scopes_yields_unlinked_lines() {
     let second_decision = signed_decision(&book, &assessor, 120, 121, 122, 123);
     // The first credential cannot be presented for the second line at all.
     let second_request = book
-        .qualification_request(ConfidentialArtifact::CreditDecision(&second_decision), id(4))
+        .qualification_request(
+            ConfidentialArtifact::CreditDecision(&second_decision),
+            id(4),
+        )
         .unwrap();
     assert_eq!(
         AnonymousPresentation::create(
@@ -691,8 +740,14 @@ fn one_subject_in_two_request_scopes_yields_unlinked_lines() {
         &other_scope_witness,
         ConfidentialArtifact::CreditDecision(&second_decision),
     );
-    book.record_confidential_credit_decision(&port, id(4), &second_presentation, second_decision, 46)
-        .unwrap();
+    book.record_confidential_credit_decision(
+        &port,
+        id(4),
+        &second_presentation,
+        second_decision,
+        46,
+    )
+    .unwrap();
 
     let line_a = book.confidential_subject(&id(50)).unwrap();
     let line_b = book.confidential_subject(&id(122)).unwrap();

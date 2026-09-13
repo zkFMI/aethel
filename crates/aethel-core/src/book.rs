@@ -37,7 +37,7 @@ pub struct RegisteredStream {
 pub struct AethelBook {
     pub providers: BTreeMap<String, ProviderDefinition>,
     pub streams: BTreeMap<String, RegisteredStream>,
-        pub series: BTreeMap<String, ReceivableSeries>,
+    pub series: BTreeMap<String, ReceivableSeries>,
     /// Who stands behind each anonymous line, as the qualification port
     /// reported it. Keyed by the line's request id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -54,7 +54,7 @@ pub struct AethelBook {
     pub used_operations: BTreeSet<String>,
     pub used_provider_nonces: BTreeSet<String>,
     pub used_allocation_nullifiers: BTreeSet<String>,
-        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub used_subject_nullifiers: BTreeSet<String>,
     /// Every (line, artifact) pair a presentation was accepted for. A second
     /// presentation for the same artifact on the same line is a replay,
@@ -79,7 +79,7 @@ impl AethelBook {
             && self.used_operations.is_empty()
             && self.used_provider_nonces.is_empty()
             && self.used_allocation_nullifiers.is_empty()
-                        && self.used_subject_nullifiers.is_empty()
+            && self.used_subject_nullifiers.is_empty()
             && self.used_presentations.is_empty()
     }
 
@@ -291,7 +291,7 @@ impl AethelBook {
         now: u64,
     ) -> Result<[u8; 32], AethelError> {
         let statement = request.statement()?;
-                let stream = self.stream(&request.series.stream_id)?;
+        let stream = self.stream(&request.series.stream_id)?;
         if stream.state.settlement_asset_id == request.series.receivable_asset_id
             || !request
                 .series
@@ -369,7 +369,7 @@ impl AethelBook {
         artifact.qualification_request(self.series(&artifact.series_id())?, issuer_provider_id)
     }
 
-        /// Atomically verifies the holder's presentation at the qualification
+    /// Atomically verifies the holder's presentation at the qualification
     /// port for this exact decision, binds or matches the anonymous line, and
     /// records the provider-signed credit decision that uses it.
     /// `issuer_provider_id` is the credential-issuer provider the presentation
@@ -396,7 +396,7 @@ impl AethelBook {
         Ok(statement)
     }
 
-        /// Records a guarantor-signed commitment after `rail` has verified that
+    /// Records a guarantor-signed commitment after `rail` has verified that
     /// the backing it names is live and the provider's.
     pub fn record_guarantee<R: SettlementRail>(
         &mut self,
@@ -471,7 +471,7 @@ impl AethelBook {
         Ok(statement)
     }
 
-        /// Atomically binds a guarantee to the same anonymous line as its credit
+    /// Atomically binds a guarantee to the same anonymous line as its credit
     /// decision, using a fresh presentation for this exact guarantee.
     pub fn record_confidential_guarantee<Q: QualificationPort, R: SettlementRail>(
         &mut self,
@@ -496,7 +496,7 @@ impl AethelBook {
         Ok(statement)
     }
 
-        /// The guarantor withdraws a guarantee that no issuance has bound. A bound
+    /// The guarantor withdraws a guarantee that no issuance has bound. A bound
     /// guarantee covers a live receivable and can only end through a claim.
     /// `witness` must show `rail` released the backing hold.
     pub fn release_guarantee<R: SettlementRail>(
@@ -548,7 +548,7 @@ impl AethelBook {
         Ok(statement)
     }
 
-        /// Records a liquidity provider's quote after `rail` has verified that the
+    /// Records a liquidity provider's quote after `rail` has verified that the
     /// reservation it names is live and holds the committed advance.
     pub fn record_funding_quote<R: SettlementRail>(
         &mut self,
@@ -636,7 +636,7 @@ impl AethelBook {
         Ok(statement)
     }
 
-        /// Issues one receivable unit. `witness` must be `rail`'s settlement of
+    /// Issues one receivable unit. `witness` must be `rail`'s settlement of
     /// exactly this issuance against the book as it stands; the book moves
     /// only after the rail has said so.
     pub fn issue_receivable<R: SettlementRail>(
@@ -768,7 +768,7 @@ impl AethelBook {
         Ok(statement)
     }
 
-        /// Consumes a bound guarantee against an attested default. `witness` must
+    /// Consumes a bound guarantee against an attested default. `witness` must
     /// be `rail`'s settlement that consumed the backing hold for this issuance
     /// and paid the recovery recipient.
     pub fn claim_guarantee<R: SettlementRail>(
@@ -863,7 +863,7 @@ impl AethelBook {
                 return Err(AethelError::InvalidState);
             }
         }
-                let mut subject_nullifiers = BTreeSet::new();
+        let mut subject_nullifiers = BTreeSet::new();
         for (key, binding) in &self.confidential_subjects {
             if !binding.is_well_formed() {
                 return Err(AethelError::InvalidConfidentialSubject);
@@ -1003,7 +1003,7 @@ impl AethelBook {
         let mut allocation_nullifiers = BTreeSet::new();
         for (key, issuance) in &self.issuances {
             issuance.statement()?;
-                        if key != &id_key(&issuance.issuance_id)
+            if key != &id_key(&issuance.issuance_id)
                 || !self.series.contains_key(&id_key(&issuance.series_id))
                 || !notes.insert(issuance.receivable_reference)
                 || !allocation_nullifiers.insert(id_key(&issuance.allocation_nullifier))
@@ -1154,7 +1154,7 @@ impl AethelBook {
         if self
             .used_operations
             .iter()
-                        .chain(&self.used_allocation_nullifiers)
+            .chain(&self.used_allocation_nullifiers)
             .chain(&self.used_subject_nullifiers)
             .chain(&self.used_presentations)
             .any(|key| !valid_hex_id(key))
@@ -1227,7 +1227,7 @@ impl AethelBook {
         binding: ConfidentialSubjectBinding,
         now: u64,
     ) -> Result<(), AethelError> {
-                if !binding.is_well_formed() {
+        if !binding.is_well_formed() {
             return Err(AethelError::InvalidConfidentialSubject);
         }
         if binding.valid_until < now {
@@ -1305,7 +1305,7 @@ impl AethelBook {
             .ok_or(AethelError::UnknownCreditDecision)
     }
 
-        fn guarantee(&self, guarantee_id: &Identifier) -> Result<&GuaranteeCommitment, AethelError> {
+    fn guarantee(&self, guarantee_id: &Identifier) -> Result<&GuaranteeCommitment, AethelError> {
         self.guarantees
             .get(&id_key(guarantee_id))
             .ok_or(AethelError::UnknownGuarantee)
@@ -1510,7 +1510,7 @@ pub enum AethelError {
     InvalidProviderKey,
     #[error("provider signature is invalid")]
     InvalidSignature,
-        #[error("guarantee-capable provider names no guarantee authority at a rail")]
+    #[error("guarantee-capable provider names no guarantee authority at a rail")]
     MissingGuaranteeAuthority,
     #[error("provider is unknown")]
     UnknownProvider,
@@ -1552,7 +1552,7 @@ pub enum AethelError {
     MissingConfidentialSubject,
     #[error("confidential subject binding does not match the provider artifact")]
     MismatchedConfidentialSubject,
-        #[error("the qualification port refused the presentation: {0}")]
+    #[error("the qualification port refused the presentation: {0}")]
     Qualification(String),
     #[error("the settlement rail refused the backing or witness: {0}")]
     Rail(String),

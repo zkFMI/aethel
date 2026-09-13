@@ -9,14 +9,13 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use aethel_core::{
-    AethelBook, AethelError, ClaimContext, CreditDecision, FundingBacking,
-    FundingBackingContext, FundingQuote, GuaranteeAuthority, GuaranteeBacking,
-    GuaranteeBackingContext, GuaranteeClaim, GuaranteeCommitment, GuaranteeRelease,
-    GuaranteeStatus, IssuanceContext, LossLayer, ProviderCapability, ProviderDefinition,
-    ProviderStatus, RailId, ReceivableIssuance, ReceivableSeries, ReceivableStatus,
-    RegisterProvider, RegisterSeries, RegisterStream, ReleaseContext, RotateProviderKey,
-    SeriesPolicy, SetProviderStatus, SettlementEvidence, SettlementRail, StreamState,
-    StreamStatus, SubjectKind,
+    AethelBook, AethelError, ClaimContext, CreditDecision, FundingBacking, FundingBackingContext,
+    FundingQuote, GuaranteeAuthority, GuaranteeBacking, GuaranteeBackingContext, GuaranteeClaim,
+    GuaranteeCommitment, GuaranteeRelease, GuaranteeStatus, IssuanceContext, LossLayer,
+    ProviderCapability, ProviderDefinition, ProviderStatus, RailId, ReceivableIssuance,
+    ReceivableSeries, ReceivableStatus, RegisterProvider, RegisterSeries, RegisterStream,
+    ReleaseContext, RotateProviderKey, SeriesPolicy, SetProviderStatus, SettlementEvidence,
+    SettlementRail, StreamState, StreamStatus, SubjectKind,
 };
 use aethel_provider_sdk::{test_support as provider_fixture, SignedArtifact};
 use ed25519_dalek::SigningKey;
@@ -134,7 +133,11 @@ impl SettlementRail for TestRail {
         self.check("issuance", ok)
     }
 
-    fn verify_release(&self, context: &ReleaseContext<'_>, witness: &Witness) -> Result<(), Refused> {
+    fn verify_release(
+        &self,
+        context: &ReleaseContext<'_>,
+        witness: &Witness,
+    ) -> Result<(), Refused> {
         let ok = self.settled.borrow().contains(&witness.0)
             && context.release.evidence.settlement_digest == witness.0;
         self.check("release", ok)
@@ -448,7 +451,12 @@ fn the_book_does_not_move_when_the_rail_refuses() {
 
     // A witness the rail never finalized.
     assert!(matches!(
-        book.issue_receivable(&rail, issuance(&book, None, None, None), &Witness(id(98)), 50),
+        book.issue_receivable(
+            &rail,
+            issuance(&book, None, None, None),
+            &Witness(id(98)),
+            50
+        ),
         Err(AethelError::Rail(_))
     ));
     assert_eq!(book, before);
@@ -624,7 +632,12 @@ fn credit_decision_cannot_substitute_for_required_guarantee() {
 
     let witness = rail.settle(id(98));
     assert_eq!(
-        book.issue_receivable(&rail, issuance(&book, Some(id(52)), None, None), &witness, 50),
+        book.issue_receivable(
+            &rail,
+            issuance(&book, Some(id(52)), None, None),
+            &witness,
+            50
+        ),
         Err(AethelError::MissingRequiredArtifact)
     );
     assert!(rail.verified.borrow().is_empty());

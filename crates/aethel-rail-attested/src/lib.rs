@@ -21,12 +21,12 @@ mod qualification;
 mod rail;
 
 pub use qualification::{
-    request_digest, AttestedQualification, IssuerKey, QualificationAttestation,
-    QualificationError, RegisterIssuerKey,
+    request_digest, AttestedQualification, IssuerKey, QualificationAttestation, QualificationError,
+    RegisterIssuerKey,
 };
 pub use rail::sign;
 pub use rail::{
-    attested_rail_id, HoldRecord, HoldStatus, Operator, OperatorStatus, RailError,
+    attested_rail_id, AttestedRail, HoldRecord, HoldStatus, Operator, OperatorStatus, RailError,
     RecordHold, RecordReservation, RegisterOperator, ReservationRecord, ReservationStatus,
-    SettledAction, SettlementAttestation, AttestedRail,
+    SettledAction, SettlementAttestation,
 };

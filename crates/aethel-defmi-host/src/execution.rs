@@ -1,6 +1,6 @@
 use crate::state::State;
-pub(crate) use defmi_avalanche_vm::application::{authorize, require_keys};
 use defmi::facility::QuorumAuthorizer;
+pub(crate) use defmi_avalanche_vm::application::{authorize, require_keys};
 use serde_json::{Map, Value};
 
 mod aethel;

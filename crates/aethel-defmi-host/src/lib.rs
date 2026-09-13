@@ -4,17 +4,19 @@
 
 use std::sync::Arc;
 
-use defmi_avalanche_vm::{application::ApplicationRuntime, state::State as LedgerState, QommVm};
 use defmi::facility::QuorumAuthorizer;
+use defmi_avalanche_vm::{application::ApplicationRuntime, state::State as LedgerState, QommVm};
 use serde_json::{Map, Value};
 
 mod clearing_state;
 mod execution;
 mod methods;
+pub mod rail;
 pub mod state;
 pub mod transaction;
 
 pub use methods::METHODS;
+pub use rail::{defmi_rail_id, DefmiRail, DefmiWitness};
 
 pub const APPLICATION_ID: &str = "aethel.v1";
 #[derive(Default)]
@@ -32,7 +34,10 @@ impl ApplicationRuntime for AethelRuntime {
         authorizer: &QuorumAuthorizer,
         timestamp: u64,
     ) -> Result<[u8; 32], String> {
-        defmi_avalanche_vm::application::require_keys(params, &["application", "method", "params"])?;
+        defmi_avalanche_vm::application::require_keys(
+            params,
+            &["application", "method", "params"],
+        )?;
         if params.get("application").and_then(Value::as_str) != Some(APPLICATION_ID) {
             return Err("unknown application for this Aethel host".into());
         }

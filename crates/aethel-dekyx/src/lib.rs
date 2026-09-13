@@ -201,12 +201,11 @@ impl DeKyxQualification {
         now: u64,
     ) -> Result<[u8; 32], DeKyxPortError> {
         let statement = providers.verify_artifact(&request, now)?;
-        let provider = providers
-            .active_provider(
-                &request.provider_id,
-                ProviderCapability::CredentialIssuer,
-                now,
-            )?;
+        let provider = providers.active_provider(
+            &request.provider_id,
+            ProviderCapability::CredentialIssuer,
+            now,
+        )?;
         if request.issuer.valid_from < provider.valid_from
             || request.issuer.valid_until > provider.valid_until
         {
@@ -247,7 +246,10 @@ impl DeKyxQualification {
     }
 
     fn ensure_unused(&self, operation_id: &Identifier) -> Result<(), DeKyxPortError> {
-        if *operation_id == ZERO || self.used_operations.contains(&aethel_types::id_key(operation_id))
+        if *operation_id == ZERO
+            || self
+                .used_operations
+                .contains(&aethel_types::id_key(operation_id))
         {
             return Err(DeKyxPortError::Replay);
         }
@@ -290,16 +292,13 @@ impl QualificationPort for DeKyxQualification {
             return Err(DeKyxError::IssuerNotAuthorized);
         }
         let eligibility = AethelEligibilityRequest::from_request(request, &issuer);
-        let verifier = self
-            .directory
-            .verifier(&eligibility.issuer_provider_id, eligibility.issuer_key_epoch)?;
-        let context = eligibility.context();
-        let verified = verifier.verify_eligibility(
-            &eligibility.requirement(),
-            &context,
-            presentation,
-            now,
+        let verifier = self.directory.verifier(
+            &eligibility.issuer_provider_id,
+            eligibility.issuer_key_epoch,
         )?;
+        let context = eligibility.context();
+        let verified =
+            verifier.verify_eligibility(&eligibility.requirement(), &context, presentation, now)?;
         if verified.issuer_id != eligibility.issuer_provider_id
             || verified.issuer_key_epoch != eligibility.issuer_key_epoch
             || verified.issuer_namespace_digest != eligibility.issuer_namespace_digest

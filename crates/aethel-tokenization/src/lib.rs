@@ -1013,8 +1013,8 @@ impl From<EncodingError> for TokenizationError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aethel_core::{SettlementEvidence, SubjectKind};
     use aethel_core::{ReceivableStatus, SeriesPolicy};
+    use aethel_core::{SettlementEvidence, SubjectKind};
 
     fn id(byte: u8) -> [u8; 32] {
         [byte; 32]

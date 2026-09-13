@@ -51,7 +51,11 @@ const ISSUER: u8 = 5;
 const SERVICER: u8 = 6;
 const KIND: [u8; 32] = [0x1d; 32];
 
-fn provider(byte: u8, capabilities: &[ProviderCapability], rail: &AttestedRail) -> RegisterProvider {
+fn provider(
+    byte: u8,
+    capabilities: &[ProviderCapability],
+    rail: &AttestedRail,
+) -> RegisterProvider {
     let key = signer(100 + byte);
     RegisterProvider {
         operation_id: id(10 + byte),
@@ -127,7 +131,11 @@ fn policy(guarantee: bool, funding: bool, confidential: bool) -> SeriesPolicy {
         requires_funding_reservation: funding,
         requires_confidential_subject: confidential,
         subject_kind: SubjectKind::LegalEntity,
-        required_qualifications: if confidential { vec![kyb()] } else { Vec::new() },
+        required_qualifications: if confidential {
+            vec![kyb()]
+        } else {
+            Vec::new()
+        },
         accepted_issuer_namespace_digest: None,
         accepted_stream_kind: Some(KIND),
         allow_secondary_transfer: true,
@@ -306,7 +314,12 @@ fn quote(book: &AethelBook, backing: FundingBacking, amount: u8) -> FundingQuote
     quote
 }
 
-fn attest(rail: &AttestedRail, attestation_id: u8, action: SettledAction, at: u64) -> SettlementAttestation {
+fn attest(
+    rail: &AttestedRail,
+    attestation_id: u8,
+    action: SettledAction,
+    at: u64,
+) -> SettlementAttestation {
     let mut attestation = SettlementAttestation {
         attestation_id: id(attestation_id),
         operator_id: id(OPERATOR),
@@ -399,7 +412,8 @@ fn a_receivable_is_backed_settled_and_claimed_through_operator_attestations() {
     ));
     assert_eq!(book, before);
     let wrong_reservation = attest(&rail, 112, issue_action(None), 50);
-    rail.apply_settlement(wrong_reservation.clone(), 50).unwrap();
+    rail.apply_settlement(wrong_reservation.clone(), 50)
+        .unwrap();
     assert_eq!(
         book.issue_receivable(
             &rail,
@@ -507,9 +521,11 @@ fn a_receivable_is_backed_settled_and_claimed_through_operator_attestations() {
     rail.validate().unwrap();
 
     // Both states round-trip through their persisted forms.
-    let reloaded: AttestedRail = serde_json::from_str(&serde_json::to_string(&rail).unwrap()).unwrap();
+    let reloaded: AttestedRail =
+        serde_json::from_str(&serde_json::to_string(&rail).unwrap()).unwrap();
     assert_eq!(reloaded, rail);
-    let reloaded: AethelBook = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+    let reloaded: AethelBook =
+        serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
     assert_eq!(reloaded, book);
 }
 
@@ -648,20 +664,38 @@ fn an_issuer_signed_qualification_opens_an_anonymous_line() {
     unqualified.qualifications.clear();
     unqualified.sign(&issuer_key).unwrap();
     assert!(matches!(
-        book.record_confidential_credit_decision(&port, id(ISSUER), &unqualified, decision.clone(), 45),
+        book.record_confidential_credit_decision(
+            &port,
+            id(ISSUER),
+            &unqualified,
+            decision.clone(),
+            45
+        ),
         Err(AethelError::Qualification(_))
     ));
     // Signed by a key the port does not know.
     attestation.sign(&signer(143)).unwrap();
     assert!(matches!(
-        book.record_confidential_credit_decision(&port, id(ISSUER), &attestation, decision.clone(), 45),
+        book.record_confidential_credit_decision(
+            &port,
+            id(ISSUER),
+            &attestation,
+            decision.clone(),
+            45
+        ),
         Err(AethelError::Qualification(_))
     ));
     // A provider without the credential-issuer capability is refused by the
     // book before the port sees anything.
     attestation.sign(&issuer_key).unwrap();
     assert_eq!(
-        book.record_confidential_credit_decision(&port, id(ASSESSOR), &attestation, decision.clone(), 45),
+        book.record_confidential_credit_decision(
+            &port,
+            id(ASSESSOR),
+            &attestation,
+            decision.clone(),
+            45
+        ),
         Err(AethelError::MissingProviderCapability)
     );
     book.record_confidential_credit_decision(&port, id(ISSUER), &attestation, decision.clone(), 45)
@@ -672,20 +706,34 @@ fn an_issuer_signed_qualification_opens_an_anonymous_line() {
     // The same attestation cannot open the line twice, and the decision's
     // attestation does not serve the guarantee: it was made for another artifact.
     assert_eq!(
-        book.record_confidential_credit_decision(&port, id(ISSUER), &attestation, decision.clone(), 45),
+        book.record_confidential_credit_decision(
+            &port,
+            id(ISSUER),
+            &attestation,
+            decision.clone(),
+            45
+        ),
         Err(AethelError::Replay)
     );
     let backing = hold(&mut rail, 63, 64, 45);
     let guarantee = guarantee(&book, backing, 64);
     assert!(matches!(
-        book.record_confidential_guarantee(&port, &rail, id(ISSUER), &attestation, guarantee.clone(), 46),
+        book.record_confidential_guarantee(
+            &port,
+            &rail,
+            id(ISSUER),
+            &attestation,
+            guarantee.clone(),
+            46
+        ),
         Err(AethelError::Qualification(_))
     ));
     let guarantee_request = book
         .qualification_request(ConfidentialArtifact::Guarantee(&guarantee), id(ISSUER))
         .unwrap();
     let mut for_guarantee = attestation.clone();
-    for_guarantee.request_digest = aethel_rail_attested::request_digest(&guarantee_request).unwrap();
+    for_guarantee.request_digest =
+        aethel_rail_attested::request_digest(&guarantee_request).unwrap();
     for_guarantee.sign(&issuer_key).unwrap();
     book.record_confidential_guarantee(&port, &rail, id(ISSUER), &for_guarantee, guarantee, 46)
         .unwrap();

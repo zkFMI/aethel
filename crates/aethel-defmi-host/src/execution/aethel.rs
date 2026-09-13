@@ -5,32 +5,27 @@
 //! and settlement. This adapter is the only place where both books are joined.
 
 use aethel_core::{
-    dekyx_core::AnonymousPresentation, CreditDecision, DefaultAttestation, FundingQuote,
-    GuaranteeClaim, GuaranteeCommitment, GuaranteeRelease, LossLayer, ProviderCapability,
-    PublishCredentialStatus, ReceivableIssuance, RegisterCredentialIssuer, RegisterProvider,
+    CreditDecision, DefaultAttestation, FundingQuote, GuaranteeClaim, GuaranteeCommitment,
+    GuaranteeRelease, LossLayer, ProviderCapability, ReceivableIssuance, RegisterProvider,
     RegisterSeries, RegisterStream, RotateProviderKey, SetProviderStatus, StreamTransition,
 };
 use aethel_deccp::{
     AethelDeCcpAdapter, AethelGuaranteeBinding, AethelGuaranteeClaim, AethelGuaranteeOffer,
     AethelGuaranteeRelease, AethelLossLayer,
 };
-use aethel_zkpi::{
-    frost,
-    receivable::{ProviderReference, ReceivableInstruction, ReceivableOperation, VerifyReceivable},
-    receivable_wire, Bounds, Venue,
-};
+use aethel_dekyx::{DeKyxQualification, PublishCredentialStatus, RegisterCredentialIssuer};
+use dekyx_core::AnonymousPresentation;
+
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use deccp_core::{ClearingBook, DefmiSettlementReceipt};
 use defmi::{
     facility::{QuorumAuthorizer, ZERO},
     participant::{ParticipantRole, ParticipantStatus},
-    settlement_verifier::settlement_verifier_key,
 };
-use zkfmi_zk::pedersen::Pedersen;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Number, Value};
-use sha2::{Digest, Sha256};
 
+use crate::rail::{defmi_rail_id, DefmiRail, DefmiWitness};
 use crate::state::{id_key, ClearingState, State};
 
 use super::deccp::{clearing_book, next_facility_state, FacilityTransition, VmDefmiPort};
@@ -161,9 +156,15 @@ pub(super) fn record_credit_decision(
         timestamp,
     )?;
     if let Some(presentation) = confidential_subject_proof(params)? {
-        state
-            .aethel
-            .record_confidential_credit_decision(&presentation, request.clone(), timestamp)
+        let (_, aethel, _, dekyx) = state.split();
+        aethel
+            .record_confidential_credit_decision(
+                &*dekyx,
+                DeKyxQualification::issuer_provider_of(&presentation),
+                &presentation,
+                request.clone(),
+                timestamp,
+            )
             .map_err(|error| error.to_string())?;
     } else {
         state
@@ -192,22 +193,29 @@ pub(super) fn record_guarantee(
         ProviderCapability::Guarantor,
         timestamp,
     )?;
-    validate_guarantee_backing(state, &request, timestamp)?;
     // DeCCP reserves the hidden capacity first, on a copy of the book, so a
     // guarantee Aethel would accept but DeCCP would not never touches state.
     let mut book = clearing_book(state)?.clone();
     let offer = deccp_offer(state, &book, &request)?;
     AethelDeCcpAdapter::reserve(&mut book, offer, &VmDefmiPort { state }, timestamp)
         .map_err(|error| format!("DeCCP refused the guarantee reservation: {error}"))?;
-    if let Some(presentation) = confidential_subject_proof(params)? {
-        state
-            .aethel
-            .record_confidential_guarantee(&presentation, request.clone(), timestamp)
+    let presentation = confidential_subject_proof(params)?;
+    let (ledger, aethel, _, dekyx) = state.split();
+    let rail = DefmiRail { ledger };
+    if let Some(presentation) = presentation {
+        aethel
+            .record_confidential_guarantee(
+                &*dekyx,
+                &rail,
+                DeKyxQualification::issuer_provider_of(&presentation),
+                &presentation,
+                request.clone(),
+                timestamp,
+            )
             .map_err(|error| error.to_string())?;
     } else {
-        state
-            .aethel
-            .record_guarantee(request.clone(), timestamp)
+        aethel
+            .record_guarantee(&rail, request.clone(), timestamp)
             .map_err(|error| error.to_string())?;
     }
     state.deccp = Some(ClearingState { book });
@@ -243,11 +251,8 @@ pub(super) fn release_guarantee(
         .clone();
     let hold = state
         .credit_holds
-        .get(&id_key(&guarantee.defmi_hold_id))
+        .get(&id_key(&guarantee.backing.hold_id))
         .ok_or_else(|| "Aethel release guarantee hold is absent".to_string())?;
-    if hold.status != "released" || hold.settlement_digest != request.defmi_settlement_digest {
-        return Err("Aethel release is not bound to the released DeFMI guarantee hold".into());
-    }
     let mut book = clearing_book(state)?.clone();
     let binding = deccp_binding(&book, &guarantee)?;
     let facility = book
@@ -260,13 +265,13 @@ pub(super) fn release_guarantee(
         deccp_after_state_digest: next_facility_state(
             facility.latest_facility_state_digest,
             FacilityTransition::Release,
-            guarantee.defmi_hold_id,
+            guarantee.backing.hold_id,
             guarantee.coverage_commitment,
             hold.updated_sequence,
         ),
-        transition_proof_digest: request.relation_proof_digest,
+        transition_proof_digest: request.evidence.proof_digest.unwrap_or(ZERO),
         receipt: DefmiSettlementReceipt {
-            receipt_digest: request.defmi_settlement_digest,
+            receipt_digest: request.evidence.settlement_digest,
             context_digest: ZERO,
             finalized_at: timestamp,
         },
@@ -280,11 +285,16 @@ pub(super) fn release_guarantee(
         timestamp,
     )
     .map_err(|error| format!("DeCCP refused the guarantee release: {error}"))?;
-    state
-        .aethel
-        .release_guarantee(request.clone(), timestamp)
+    let (ledger, aethel, deccp, _) = state.split();
+    aethel
+        .release_guarantee(
+            &DefmiRail { ledger },
+            request.clone(),
+            &DefmiWitness::Release,
+            timestamp,
+        )
         .map_err(|error| error.to_string())?;
-    state.deccp = Some(ClearingState { book });
+    *deccp = Some(ClearingState { book });
     record_global_operation(state, request.operation_id, statement);
     Ok(statement)
 }
@@ -369,9 +379,9 @@ pub(super) fn register_credential_issuer(
         ProviderCapability::CredentialIssuer,
         timestamp,
     )?;
-    state
-        .aethel
-        .register_credential_issuer(request.clone(), timestamp)
+    let (_, aethel, _, dekyx) = state.split();
+    dekyx
+        .register_credential_issuer(&*aethel, request.clone(), timestamp)
         .map_err(|error| error.to_string())?;
     record_global_operation(state, request.operation_id, statement);
     Ok(statement)
@@ -391,7 +401,7 @@ pub(super) fn publish_credential_status(
     authorize(state, params, statement, authorizer)?;
     ensure_global_operation_unused(state, request.operation_id)?;
     state
-        .aethel
+        .dekyx
         .publish_credential_status(request.clone(), timestamp)
         .map_err(|error| error.to_string())?;
     record_global_operation(state, request.operation_id, statement);
@@ -415,10 +425,9 @@ pub(super) fn record_funding_quote(
         ProviderCapability::LiquidityProvider,
         timestamp,
     )?;
-    validate_funding_backing(state, &request, timestamp)?;
-    state
-        .aethel
-        .record_funding_quote(request.clone(), timestamp)
+    let (ledger, aethel, _, _) = state.split();
+    aethel
+        .record_funding_quote(&DefmiRail { ledger }, request.clone(), timestamp)
         .map_err(|error| error.to_string())?;
     record_global_operation(state, request.operation_id, statement);
     Ok(statement)
@@ -440,8 +449,7 @@ pub(super) fn issue_receivable(
     ensure_global_operation_unused(state, request.operation_id)?;
     validate_issuance_provider_status(state, &request, timestamp)?;
     let raw = base64_field(params, "zkpi")?;
-    let instruction = verify_receivable_zkpi(state, &raw, timestamp)?;
-    validate_issuance_binding(state, &request, &instruction)?;
+    let instruction = DefmiRail { ledger: state }.verify_instruction(&raw, timestamp)?;
     let clearing = match request.guarantee_id {
         Some(guarantee_id) => {
             let guarantee = state
@@ -463,12 +471,17 @@ pub(super) fn issue_receivable(
         }
         None => None,
     };
-    state
-        .aethel
-        .issue_receivable(request.clone(), timestamp)
+    let (ledger, aethel, deccp, _) = state.split();
+    aethel
+        .issue_receivable(
+            &DefmiRail { ledger },
+            request.clone(),
+            &DefmiWitness::Instruction(Box::new(instruction)),
+            timestamp,
+        )
         .map_err(|error| error.to_string())?;
     if clearing.is_some() {
-        state.deccp = clearing;
+        *deccp = clearing;
     }
     record_global_operation(state, request.operation_id, statement);
     Ok(statement)
@@ -513,16 +526,19 @@ pub(super) fn claim_guarantee(
     let statement = request.statement().map_err(|error| error.to_string())?;
     authorize(state, params, statement, authorizer)?;
     ensure_global_operation_unused(state, request.operation_id)?;
-    validate_claim_backing(state, &request)?;
     let raw = base64_field(params, "zkpi")?;
-    let instruction = verify_receivable_zkpi(state, &raw, timestamp)?;
-    validate_claim_binding(state, &request, &instruction)?;
+    let instruction = DefmiRail { ledger: state }.verify_instruction(&raw, timestamp)?;
     let book = consume_deccp_guarantee(state, &request, timestamp)?;
-    state
-        .aethel
-        .claim_guarantee(request.clone(), timestamp)
+    let (ledger, aethel, deccp, _) = state.split();
+    aethel
+        .claim_guarantee(
+            &DefmiRail { ledger },
+            request.clone(),
+            &DefmiWitness::Instruction(Box::new(instruction)),
+            timestamp,
+        )
         .map_err(|error| error.to_string())?;
-    state.deccp = Some(ClearingState { book });
+    *deccp = Some(ClearingState { book });
     record_global_operation(state, request.operation_id, statement);
     Ok(statement)
 }
@@ -546,7 +562,7 @@ fn consume_deccp_guarantee(
         .ok_or_else(|| "Aethel claim names an unknown default attestation".to_string())?;
     let hold = state
         .credit_holds
-        .get(&id_key(&guarantee.defmi_hold_id))
+        .get(&id_key(&guarantee.backing.hold_id))
         .ok_or_else(|| "Aethel claim guarantee hold is absent".to_string())?;
     let mut book = clearing_book(state)?.clone();
     let binding = deccp_binding(&book, guarantee)?;
@@ -562,13 +578,13 @@ fn consume_deccp_guarantee(
         deccp_after_state_digest: next_facility_state(
             facility.latest_facility_state_digest,
             FacilityTransition::Claim,
-            guarantee.defmi_hold_id,
+            guarantee.backing.hold_id,
             guarantee.coverage_commitment,
             hold.updated_sequence,
         ),
-        transition_proof_digest: request.relation_proof_digest,
+        transition_proof_digest: request.evidence.proof_digest.unwrap_or(ZERO),
         receipt: DefmiSettlementReceipt {
-            receipt_digest: request.defmi_settlement_digest,
+            receipt_digest: request.evidence.settlement_digest,
             context_digest: ZERO,
             finalized_at: timestamp,
         },
@@ -597,11 +613,11 @@ fn deccp_offer(
     guarantee: &GuaranteeCommitment,
 ) -> Result<AethelGuaranteeOffer, String> {
     let facility = book
-        .confidential_guarantee_facility(&guarantee.defmi_facility_id)
+        .confidential_guarantee_facility(&guarantee.backing.facility_id)
         .ok_or_else(|| "Aethel guarantee names a facility DeCCP does not clear".to_string())?;
     let hold = state
         .credit_holds
-        .get(&id_key(&guarantee.defmi_hold_id))
+        .get(&id_key(&guarantee.backing.hold_id))
         .ok_or_else(|| "Aethel guarantee names an unknown DeFMI hold".to_string())?;
     Ok(AethelGuaranteeOffer {
         operation_id: guarantee.operation_id,
@@ -618,19 +634,19 @@ fn deccp_offer(
         deccp_after_state_digest: next_facility_state(
             facility.latest_facility_state_digest,
             FacilityTransition::Reserve,
-            guarantee.defmi_hold_id,
+            guarantee.backing.hold_id,
             guarantee.coverage_commitment,
             hold.created_sequence,
         ),
         deccp_hold_id: guarantee.guarantee_id,
-        defmi_facility_id: guarantee.defmi_facility_id,
-        defmi_hold_id: guarantee.defmi_hold_id,
+        defmi_facility_id: guarantee.backing.facility_id,
+        defmi_hold_id: guarantee.backing.hold_id,
         coverage_commitment: guarantee.coverage_commitment,
         beneficiary_subject_line_id: facility.beneficiary_subject_line_id,
         loss_layer: deccp_loss_layer(guarantee.loss_layer),
         guarantee_terms_digest: guarantee.guarantee_terms_digest,
         claim_policy_digest: guarantee.claim_policy_digest,
-        relation_proof_digest: guarantee.relation_proof_digest,
+        relation_proof_digest: guarantee.proof_digest.unwrap_or(ZERO),
         valid_until: guarantee.valid_until,
         nonce: guarantee.nonce,
     })
@@ -645,9 +661,9 @@ fn deccp_binding(
     let hold = book
         .confidential_guarantee_hold(&guarantee.guarantee_id)
         .ok_or_else(|| "DeCCP holds no reservation for the Aethel guarantee".to_string())?;
-    if hold.defmi_hold_id != guarantee.defmi_hold_id
+    if hold.defmi_hold_id != guarantee.backing.hold_id
         || hold.coverage_commitment != guarantee.coverage_commitment
-        || hold.facility_id != guarantee.defmi_facility_id
+        || hold.facility_id != guarantee.backing.facility_id
     {
         return Err("DeCCP reservation and Aethel guarantee describe different holds".into());
     }
@@ -661,13 +677,13 @@ fn deccp_binding(
         credit_decision_id: guarantee.credit_decision_id,
         deccp_facility_id: hold.facility_id,
         deccp_hold_id: hold.hold_id,
-        defmi_facility_id: guarantee.defmi_facility_id,
-        defmi_hold_id: guarantee.defmi_hold_id,
+        defmi_facility_id: guarantee.backing.facility_id,
+        defmi_hold_id: guarantee.backing.hold_id,
         coverage_commitment: guarantee.coverage_commitment,
         loss_layer: deccp_loss_layer(guarantee.loss_layer),
         guarantee_terms_digest: guarantee.guarantee_terms_digest,
         claim_policy_digest: guarantee.claim_policy_digest,
-        relation_proof_digest: guarantee.relation_proof_digest,
+        relation_proof_digest: guarantee.proof_digest.unwrap_or(ZERO),
         valid_until: guarantee.valid_until,
         nonce: guarantee.nonce,
     })
@@ -709,10 +725,13 @@ fn validate_provider_identity(state: &State, request: &RegisterProvider) -> Resu
             );
         }
     }
-    if let Some(guarantor_id) = provider.defmi_guarantor_id {
+    if let Some(authority) = provider.guarantee_authority {
+        if authority.rail_id != defmi_rail_id() {
+            return Err("Aethel guarantee provider names a rail other than DeFMI".into());
+        }
         let guarantor = state
             .guarantors
-            .get(&id_key(&guarantor_id))
+            .get(&id_key(&authority.authority_id))
             .ok_or_else(|| "Aethel guarantee provider has no DeFMI guarantor".to_string())?;
         if !guarantor.active
             || guarantor.public_key != provider.public_key
@@ -748,12 +767,15 @@ fn validate_provider_runtime(
         return Err("Aethel provider no longer matches its active participant key epoch".into());
     }
     if capability == ProviderCapability::Guarantor {
-        let guarantor_id = provider
-            .defmi_guarantor_id
+        let authority = provider
+            .guarantee_authority
             .ok_or_else(|| "guarantee provider has no DeFMI guarantor identity".to_string())?;
+        if authority.rail_id != defmi_rail_id() {
+            return Err("Aethel guarantee provider names a rail other than DeFMI".into());
+        }
         let guarantor = state
             .guarantors
-            .get(&id_key(&guarantor_id))
+            .get(&id_key(&authority.authority_id))
             .ok_or_else(|| "Aethel guarantee provider has no DeFMI guarantor".to_string())?;
         // The DeFMI guarantor record is bound to the key the provider was
         // registered with; Aethel key rotation does not re-bind it.
@@ -817,7 +839,6 @@ fn validate_issuance_provider_status(
             ProviderCapability::Guarantor,
             timestamp,
         )?;
-        validate_guarantee_backing(state, guarantee, timestamp)?;
     }
     if let Some(quote_id) = request.funding_quote_id {
         let quote = state
@@ -831,425 +852,8 @@ fn validate_issuance_provider_status(
             ProviderCapability::LiquidityProvider,
             timestamp,
         )?;
-        validate_funding_backing(state, quote, timestamp)?;
     }
     Ok(())
-}
-
-fn validate_guarantee_backing(
-    state: &State,
-    request: &GuaranteeCommitment,
-    timestamp: u64,
-) -> Result<(), String> {
-    let provider = state
-        .aethel
-        .provider(&request.provider_id)
-        .map_err(|e| e.to_string())?;
-    let guarantor_id = provider
-        .defmi_guarantor_id
-        .ok_or_else(|| "guarantee provider has no DeFMI guarantor identity".to_string())?;
-    let facility = state
-        .credit_facilities
-        .get(&id_key(&request.defmi_facility_id))
-        .ok_or_else(|| "Aethel guarantee names an unknown DeFMI facility".to_string())?;
-    let hold = state
-        .credit_holds
-        .get(&id_key(&request.defmi_hold_id))
-        .ok_or_else(|| "Aethel guarantee names an unknown DeFMI hold".to_string())?;
-    let series = state
-        .aethel
-        .series
-        .get(&id_key(&request.series_id))
-        .ok_or_else(|| "Aethel guarantee names an unknown series".to_string())?;
-    let stream = state
-        .aethel
-        .stream(&series.stream_id)
-        .map_err(|e| e.to_string())?;
-    if facility.guarantor_id != guarantor_id
-        || facility.rail_asset_id != stream.state.settlement_asset_id
-        || facility.status != "active"
-        || timestamp < facility.valid_from
-        || request.valid_until > facility.valid_until
-        || hold.facility_id != request.defmi_facility_id
-        || hold.amount_commitment != request.coverage_commitment
-        || hold.status != "active"
-        || hold.settlement_digest != ZERO
-        || request.valid_until > hold.expires_at
-    {
-        return Err("Aethel guarantee is not backed by the named live DeFMI hold".into());
-    }
-    Ok(())
-}
-
-fn validate_funding_backing(
-    state: &State,
-    request: &FundingQuote,
-    timestamp: u64,
-) -> Result<(), String> {
-    let reserve = state
-        .note_reservations
-        .get(&id_key(&request.cash_reservation_id))
-        .ok_or_else(|| "Aethel funding quote names an unknown DeFMI cash reserve".to_string())?;
-    if reserve.asset_id != request.cash_asset_id
-        || reserve.amount_commitment != request.advance_commitment
-        || reserve.status != "active"
-        || reserve.settlement_digest != ZERO
-        || timestamp > request.valid_until
-    {
-        return Err("Aethel funding quote is not backed by the named live cash reserve".into());
-    }
-    Ok(())
-}
-
-fn validate_issuance_binding(
-    state: &State,
-    request: &ReceivableIssuance,
-    instruction: &ReceivableInstruction,
-) -> Result<(), String> {
-    let wire_digest = instruction_wire_digest(instruction);
-    if wire_digest != request.zkpi_digest {
-        return Err("Aethel issuance zkPI digest differs from its canonical wire".into());
-    }
-    let series = state
-        .aethel
-        .series
-        .get(&id_key(&request.series_id))
-        .ok_or_else(|| "Aethel issuance names an unknown series".to_string())?;
-    let stream = state
-        .aethel
-        .stream(&series.stream_id)
-        .map_err(|e| e.to_string())?;
-    let after = stream
-        .state
-        .valid_issuance_successor(request.after_pledged_commitment)
-        .map_err(|error| error.to_string())?;
-    let note = state
-        .notes
-        .get(&id_key(&request.note_id))
-        .ok_or_else(|| "Aethel issuance names an unknown DeFMI note".to_string())?;
-    let expected_note_lock = if series.policy.allow_secondary_transfer {
-        ZERO
-    } else {
-        request.series_id
-    };
-    if note.asset_id != series.receivable_asset_id
-        || note.value_commitment != request.face_value_commitment
-        || note.lock_id != expected_note_lock
-    {
-        return Err("DeFMI note transfer policy, Aethel series, and face commitment differ".into());
-    }
-    let context = &instruction.context;
-    if context.operation != ReceivableOperation::Issue
-        || context.aethel_domain_id != series.aethel_domain_id
-        || context.request_id != request.request_id
-        || context.action_id != request.issuance_id
-        || context.series_id != request.series_id
-        || context.stream_id != series.stream_id
-        || context.stream_state_version != request.before_stream_state_version
-        || context.before_stream_state_root != request.before_stream_state_root
-        || context.after_stream_state_root != after.root().map_err(|e| e.to_string())?
-        || context.eligible_commitment != stream.state.eligible_commitment
-        || context.before_pledged_commitment != stream.state.pledged_commitment
-        || context.after_pledged_commitment != request.after_pledged_commitment
-        || context.receivable_note_id != request.note_id
-        || context.settlement_asset_id != stream.state.settlement_asset_id
-        || context.credit != credit_reference(state, request.credit_decision_id)?
-        || context.guarantee != guarantee_reference(state, request.guarantee_id)?
-        || context.funding != funding_reference(state, request.funding_quote_id)?
-        || context.policy_digest != series.policy.eligibility_policy_digest
-        || context.relation_proof_digest != request.relation_proof_digest
-        || context.operation_nullifier != request.allocation_nullifier
-        || context.before_aethel_root != state.aethel.root().map_err(|e| e.to_string())?
-        || instruction
-            .instruction
-            .amount_commitment
-            .compress()
-            .to_bytes()
-            != request.face_value_commitment
-        || instruction.instruction.payee_handle.compress().to_bytes() != request.owner_commitment
-    {
-        return Err("Aethel issuance and streaming-receivable zkPI bindings differ".into());
-    }
-    if series.policy.requires_confidential_subject {
-        let binding = state
-            .aethel
-            .confidential_subject(&request.request_id)
-            .ok_or_else(|| "confidential Aethel issuance has no subject binding".to_string())?;
-        if binding.policy_digest != series.policy.eligibility_policy_digest {
-            return Err("confidential Aethel subject uses another eligibility policy".into());
-        }
-        if let Some(decision_id) = request.credit_decision_id {
-            let decision = state
-                .aethel
-                .credit_decisions
-                .get(&id_key(&decision_id))
-                .ok_or_else(|| "confidential Aethel issuance has no credit decision".to_string())?;
-            if decision.decision_terms_commitment != context.eligible_commitment {
-                return Err(
-                    "confidential credit-line commitment differs from zkPI eligible capacity"
-                        .into(),
-                );
-            }
-        }
-    }
-    let expected_consideration = if let Some(quote_id) = request.funding_quote_id {
-        state
-            .aethel
-            .funding_quotes
-            .get(&id_key(&quote_id))
-            .expect("reference helper checked quote")
-            .advance_commitment
-    } else if let Some(guarantee_id) = request.guarantee_id {
-        state
-            .aethel
-            .guarantees
-            .get(&id_key(&guarantee_id))
-            .expect("reference helper checked guarantee")
-            .coverage_commitment
-    } else {
-        request.face_value_commitment
-    };
-    if instruction
-        .instruction
-        .price_commitment
-        .compress()
-        .to_bytes()
-        != expected_consideration
-    {
-        return Err(
-            "Aethel issuance zkPI consideration commitment is not funding or coverage".into(),
-        );
-    }
-    Ok(())
-}
-
-fn validate_claim_backing(state: &State, request: &GuaranteeClaim) -> Result<(), String> {
-    let guarantee = state
-        .aethel
-        .guarantees
-        .get(&id_key(&request.guarantee_id))
-        .ok_or_else(|| "Aethel claim names an unknown guarantee".to_string())?;
-    let hold = state
-        .credit_holds
-        .get(&id_key(&guarantee.defmi_hold_id))
-        .ok_or_else(|| "Aethel claim guarantee hold is absent".to_string())?;
-    let facility = state
-        .credit_facilities
-        .get(&id_key(&guarantee.defmi_facility_id))
-        .ok_or_else(|| "Aethel claim guarantee facility is absent".to_string())?;
-    let issuance = state
-        .aethel
-        .issuances
-        .get(&id_key(&request.issuance_id))
-        .ok_or_else(|| "Aethel claim names an unknown issuance".to_string())?;
-    let series = state
-        .aethel
-        .series
-        .get(&id_key(&issuance.series_id))
-        .ok_or_else(|| "Aethel claim issuance has no series".to_string())?;
-    if hold.status != "consumed"
-        || hold.settlement_digest != request.defmi_settlement_digest
-        || hold.amount_commitment != guarantee.coverage_commitment
-        || request.claim_amount_commitment != guarantee.coverage_commitment
-    {
-        return Err(
-            "Aethel full-cover claim is not bound to the consumed DeFMI guarantee hold".into(),
-        );
-    }
-    let has_delivery_entitlement = state.note_claims.values().any(|claim| {
-        claim.source_hold_id == guarantee.defmi_hold_id
-            && claim.asset_id == facility.rail_asset_id
-            && claim.value_commitment == request.claim_amount_commitment
-            && claim.recipient_commitment == request.recovery_recipient_commitment
-            && claim.kind == "delivery"
-            && matches!(claim.status.as_str(), "active" | "materialized")
-            && claim.settlement_digest == request.defmi_settlement_digest
-    });
-    if !has_delivery_entitlement {
-        return Err(
-            "Aethel claim has no matching DeFMI delivery entitlement for its recipient".into(),
-        );
-    }
-    if !state.note_serials.values().any(|serial| {
-        serial.asset_id == series.receivable_asset_id
-            && serial.statement == request.defmi_settlement_digest
-    }) {
-        return Err(
-            "Aethel claim settlement did not consume a note from the receivable series".into(),
-        );
-    }
-    Ok(())
-}
-
-fn validate_claim_binding(
-    state: &State,
-    request: &GuaranteeClaim,
-    instruction: &ReceivableInstruction,
-) -> Result<(), String> {
-    if instruction_wire_digest(instruction) != request.zkpi_digest {
-        return Err("Aethel claim zkPI digest differs from its canonical wire".into());
-    }
-    let issuance = state
-        .aethel
-        .issuances
-        .get(&id_key(&request.issuance_id))
-        .ok_or_else(|| "Aethel claim names an unknown issuance".to_string())?;
-    let series = state
-        .aethel
-        .series
-        .get(&id_key(&issuance.series_id))
-        .ok_or_else(|| "Aethel claim issuance has no series".to_string())?;
-    let stream = state
-        .aethel
-        .stream(&series.stream_id)
-        .map_err(|e| e.to_string())?;
-    let context = &instruction.context;
-    if context.operation != ReceivableOperation::ClaimGuarantee
-        || context.aethel_domain_id != series.aethel_domain_id
-        || context.request_id != issuance.request_id
-        || context.action_id != request.claim_id
-        || context.series_id != issuance.series_id
-        || context.stream_id != series.stream_id
-        || context.stream_state_version != stream.state.version
-        || context.before_stream_state_root != stream.state.root().map_err(|e| e.to_string())?
-        || context.after_stream_state_root != context.before_stream_state_root
-        || context.eligible_commitment != stream.state.eligible_commitment
-        || context.before_pledged_commitment != stream.state.pledged_commitment
-        || context.after_pledged_commitment != stream.state.pledged_commitment
-        || context.receivable_note_id != issuance.note_id
-        || context.settlement_asset_id != stream.state.settlement_asset_id
-        || context.credit != credit_reference(state, issuance.credit_decision_id)?
-        || context.guarantee != guarantee_reference(state, Some(request.guarantee_id))?
-        || !context.funding.is_absent()
-        || context.policy_digest != series.policy.claim_policy_digest
-        || context.relation_proof_digest != request.relation_proof_digest
-        || context.operation_nullifier != request.claim_id
-        || context.before_aethel_root != state.aethel.root().map_err(|e| e.to_string())?
-        || instruction
-            .instruction
-            .amount_commitment
-            .compress()
-            .to_bytes()
-            != request.claim_amount_commitment
-        || instruction
-            .instruction
-            .price_commitment
-            .compress()
-            .to_bytes()
-            != request.claim_amount_commitment
-        || instruction.instruction.payee_handle.compress().to_bytes()
-            != request.recovery_recipient_commitment
-    {
-        return Err("Aethel guarantee claim and zkPI bindings differ".into());
-    }
-    Ok(())
-}
-
-fn verify_receivable_zkpi(
-    state: &State,
-    raw: &[u8],
-    timestamp: u64,
-) -> Result<ReceivableInstruction, String> {
-    let instruction = receivable_wire::decode(raw)
-        .map_err(|error| format!("streaming-receivable zkPI wire is invalid: {error:?}"))?;
-    let context = &instruction.context;
-    let verifier = state
-        .settlement_verifiers
-        .get(&id_key(&settlement_verifier_key(
-            context.venue_id,
-            context.verifier_epoch,
-        )))
-        .ok_or_else(|| "streaming-receivable zkPI has no governance-pinned verifier".to_string())?;
-    if verifier.defmi_id != context.defmi_id
-        || timestamp < verifier.valid_from
-        || timestamp > verifier.valid_until
-    {
-        return Err("streaming-receivable verifier is outside its DeFMI epoch".into());
-    }
-    let public = frost::keys::PublicKeyPackage::deserialize(&verifier.frost_public_package)
-        .map_err(|_| "streaming-receivable FROST package is invalid".to_string())?;
-    let bounds = Bounds {
-        amount_bits: usize::from(verifier.amount_bits),
-        price_bits: usize::from(verifier.price_bits),
-        max_horizon: verifier.max_horizon,
-    };
-    Venue::new(Pedersen::new(b"qomm:defmi:v1"), &bounds, public)
-        .require_threshold_ranges()
-        .require_pq_committee(verifier.pq_committee.clone())
-        .map_err(str::to_string)?
-        .verify_receivable(&instruction, timestamp)
-        .map_err(|error| format!("streaming-receivable zkPI verification failed: {error}"))?;
-    Ok(instruction)
-}
-
-fn credit_reference(
-    state: &State,
-    decision_id: Option<[u8; 32]>,
-) -> Result<ProviderReference, String> {
-    let Some(decision_id) = decision_id else {
-        return Ok(ProviderReference::absent());
-    };
-    let decision = state
-        .aethel
-        .credit_decisions
-        .get(&id_key(&decision_id))
-        .ok_or_else(|| "zkPI names an unknown Aethel credit decision".to_string())?;
-    Ok(ProviderReference {
-        artifact_id: decision_id,
-        provider_id: decision.provider_id,
-        backing_id: credit_backing_id(decision),
-    })
-}
-
-fn guarantee_reference(
-    state: &State,
-    guarantee_id: Option<[u8; 32]>,
-) -> Result<ProviderReference, String> {
-    let Some(guarantee_id) = guarantee_id else {
-        return Ok(ProviderReference::absent());
-    };
-    let guarantee = state
-        .aethel
-        .guarantees
-        .get(&id_key(&guarantee_id))
-        .ok_or_else(|| "zkPI names an unknown Aethel guarantee".to_string())?;
-    Ok(ProviderReference {
-        artifact_id: guarantee_id,
-        provider_id: guarantee.provider_id,
-        backing_id: guarantee.defmi_hold_id,
-    })
-}
-
-fn funding_reference(
-    state: &State,
-    quote_id: Option<[u8; 32]>,
-) -> Result<ProviderReference, String> {
-    let Some(quote_id) = quote_id else {
-        return Ok(ProviderReference::absent());
-    };
-    let quote = state
-        .aethel
-        .funding_quotes
-        .get(&id_key(&quote_id))
-        .ok_or_else(|| "zkPI names an unknown Aethel funding quote".to_string())?;
-    Ok(ProviderReference {
-        artifact_id: quote_id,
-        provider_id: quote.provider_id,
-        backing_id: quote.cash_reservation_id,
-    })
-}
-
-fn instruction_wire_digest(instruction: &ReceivableInstruction) -> [u8; 32] {
-    Sha256::digest(receivable_wire::encode(instruction)).into()
-}
-
-fn credit_backing_id(decision: &CreditDecision) -> [u8; 32] {
-    let mut hash = Sha256::new();
-    hash.update(b"AETHEL:CREDIT-BACKING:v1");
-    hash.update(decision.model_digest);
-    hash.update(decision.policy_digest);
-    hash.update(decision.relation_proof_digest);
-    hash.finalize().into()
 }
 
 fn require_active_asset(state: &State, asset_id: [u8; 32], name: &str) -> Result<(), String> {
@@ -1317,8 +921,8 @@ fn require_aethel_artifact_keys(params: &Map<String, Value>) -> Result<(), Strin
     }
 }
 
-/// The holder's DeKYX presentation for exactly this artifact. Verification
-/// happens inside `aethel-core` against the DeKYX issuer directory it stores.
+/// The holder's DeKYX presentation for exactly this artifact. The book hands
+/// it to the DeKYX qualification port stored beside it.
 fn confidential_subject_proof(
     params: &Map<String, Value>,
 ) -> Result<Option<AnonymousPresentation>, String> {

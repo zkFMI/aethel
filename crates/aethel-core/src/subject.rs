@@ -10,7 +10,9 @@ use sha2::{Digest, Sha256};
 
 use aethel_types::{QualificationRequest, SubjectBinding};
 
-use crate::{AethelError, Commitment, CreditDecision, GuaranteeCommitment, Identifier, ReceivableSeries};
+use crate::{
+    AethelError, Commitment, CreditDecision, GuaranteeCommitment, Identifier, ReceivableSeries,
+};
 
 const CREDIT_DECISION_ACTION_DOMAIN: &[u8] = b"AETHEL:SUBJECT-ACTION:CREDIT-DECISION:v1";
 const GUARANTEE_ACTION_DOMAIN: &[u8] = b"AETHEL:SUBJECT-ACTION:GUARANTEE:v1";

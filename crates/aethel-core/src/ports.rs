@@ -18,9 +18,7 @@
 
 use std::fmt::Display;
 
-use aethel_types::{
-    Commitment, QualificationRequest, RailId, SettlementEvidence, SubjectBinding,
-};
+use aethel_types::{Commitment, QualificationRequest, RailId, SettlementEvidence, SubjectBinding};
 
 use crate::{
     CreditDecision, FundingQuote, GuaranteeClaim, GuaranteeCommitment, GuaranteeRelease,
@@ -115,8 +113,10 @@ pub trait SettlementRail {
 
     /// The named reservation exists, is live, is in the stream's settlement
     /// asset and holds exactly the committed advance.
-    fn verify_funding_backing(&self, context: &FundingBackingContext<'_>)
-        -> Result<(), Self::Error>;
+    fn verify_funding_backing(
+        &self,
+        context: &FundingBackingContext<'_>,
+    ) -> Result<(), Self::Error>;
 
     /// The witness settles exactly this issuance: same receivable reference,
     /// same face value and owner, same artifacts, produced against the book
@@ -165,6 +165,9 @@ pub trait QualificationPort {
 
 /// Checks the book itself makes of settlement evidence before any rail sees
 /// it: the evidence names this rail, and its shape is complete.
-pub(crate) fn evidence_names_rail<R: SettlementRail>(rail: &R, evidence: &SettlementEvidence) -> bool {
+pub(crate) fn evidence_names_rail<R: SettlementRail>(
+    rail: &R,
+    evidence: &SettlementEvidence,
+) -> bool {
     evidence.is_well_formed() && evidence.rail_id == rail.rail_id()
 }

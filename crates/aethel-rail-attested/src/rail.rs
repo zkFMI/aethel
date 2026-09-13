@@ -6,12 +6,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use aethel_core::{
-    ClaimContext, FundingBackingContext, GuaranteeBackingContext, IssuanceContext,
-    ReleaseContext, SettlementRail,
+    ClaimContext, FundingBackingContext, GuaranteeBackingContext, IssuanceContext, ReleaseContext,
+    SettlementRail,
 };
 use aethel_types::{
-    digest, id_key, is_verifying_key, valid_time, valid_window, verify_key_signature,
-    Commitment, Identifier, RailId, ZERO,
+    digest, id_key, is_verifying_key, valid_time, valid_window, verify_key_signature, Commitment,
+    Identifier, RailId, ZERO,
 };
 
 const RAIL_ID_DOMAIN: &[u8] = b"AETHEL:RAIL:ATTESTED:v1";
@@ -285,8 +285,13 @@ pub struct SettlementAttestation {
 
 impl SettlementAttestation {
     pub fn statement(&self) -> Result<Commitment, RailError> {
-        if [self.attestation_id, self.operator_id, self.rail_id, self.instruction_digest]
-            .contains(&ZERO)
+        if [
+            self.attestation_id,
+            self.operator_id,
+            self.rail_id,
+            self.instruction_digest,
+        ]
+        .contains(&ZERO)
             || !valid_time(self.settled_at)
         {
             return Err(RailError::InvalidRecord);
@@ -392,7 +397,10 @@ impl AttestedRail {
         self.settlements.get(&id_key(settlement_digest))
     }
 
-    pub fn register_operator(&mut self, request: RegisterOperator) -> Result<Commitment, RailError> {
+    pub fn register_operator(
+        &mut self,
+        request: RegisterOperator,
+    ) -> Result<Commitment, RailError> {
         let statement = request.statement()?;
         let key = id_key(&request.operator.operator_id);
         if self.operators.contains_key(&key) {
@@ -505,7 +513,8 @@ impl AttestedRail {
                     .holds
                     .get_mut(&id_key(hold_id))
                     .ok_or(RailError::UnknownHold)?;
-                if hold.status != HoldStatus::Active || hold.coverage_commitment != *amount_commitment
+                if hold.status != HoldStatus::Active
+                    || hold.coverage_commitment != *amount_commitment
                 {
                     return Err(RailError::HoldUnavailable);
                 }
@@ -680,9 +689,7 @@ impl SettlementRail for AttestedRail {
         else {
             return Err(RailError::Mismatch);
         };
-        let expected_reservation = context
-            .funding
-            .map(|quote| quote.backing.reservation_id);
+        let expected_reservation = context.funding.map(|quote| quote.backing.reservation_id);
         if *issuance_id != issuance.issuance_id
             || *request_id != issuance.request_id
             || *series_id != issuance.series_id
