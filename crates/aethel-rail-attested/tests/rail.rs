@@ -32,11 +32,10 @@ fn signer(seed: u8) -> SigningKey {
 }
 
 fn sign_artifact<A: SignedArtifact>(artifact: &mut A, key: &SigningKey) {
-    let participant = [artifact.provider_id()[0] + 40; 32];
     aethel_provider_sdk::sign_artifact(
         artifact,
-        &provider_fixture::signer(key),
-        &provider_fixture::key_record(key, participant, 1),
+        &provider_fixture::ed25519_signer(key),
+        &provider_fixture::ed25519_key_record(key, 1),
     )
     .unwrap();
 }
@@ -64,7 +63,7 @@ fn provider(
             participant_id: id(byte + 40),
             capabilities: capabilities.iter().copied().collect::<BTreeSet<_>>(),
             public_key: key.verifying_key().to_bytes(),
-            artifact_key: provider_fixture::key_record(&key, id(byte + 40), 1),
+            artifact_key: provider_fixture::ed25519_key_record(&key, 1),
             policy_registry_digest: id(byte + 80),
             guarantee_authority: capabilities
                 .contains(&ProviderCapability::Guarantor)

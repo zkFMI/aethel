@@ -324,7 +324,7 @@ pub(super) fn rotate_provider_key(
     if timestamp < participant.valid_from
         || timestamp > participant.valid_until
         || participant.keys.quote.public_key != request.next_public_key
-        || request.next_artifact_key.public_key.get(32..)
+        || request.next_artifact_key.pq_public_key()
             != Some(participant.keys.quote.pq_public_key.as_slice())
     {
         return Err(
@@ -703,7 +703,7 @@ fn validate_provider_identity(state: &State, request: &RegisterProvider) -> Resu
     if provider.valid_from < participant.valid_from
         || provider.valid_until > participant.valid_until
         || participant.keys.quote.public_key != provider.public_key
-        || provider.artifact_key.public_key.get(32..)
+        || provider.artifact_key.pq_public_key()
             != Some(participant.keys.quote.pq_public_key.as_slice())
     {
         return Err(
@@ -735,8 +735,7 @@ fn validate_provider_identity(state: &State, request: &RegisterProvider) -> Resu
             .ok_or_else(|| "Aethel guarantee provider has no DeFMI guarantor".to_string())?;
         if !guarantor.active
             || guarantor.public_key != provider.public_key
-            || provider.artifact_key.public_key.get(32..)
-                != Some(guarantor.pq_public_key.as_slice())
+            || provider.artifact_key.pq_public_key() != Some(guarantor.pq_public_key.as_slice())
         {
             return Err("Aethel guarantee provider and DeFMI guarantor identity differ".into());
         }
@@ -761,7 +760,7 @@ fn validate_provider_runtime(
     if timestamp < participant.valid_from
         || timestamp > participant.valid_until
         || participant.keys.quote.public_key != provider.public_key
-        || provider.artifact_key.public_key.get(32..)
+        || provider.artifact_key.pq_public_key()
             != Some(participant.keys.quote.pq_public_key.as_slice())
     {
         return Err("Aethel provider no longer matches its active participant key epoch".into());
@@ -785,8 +784,7 @@ fn validate_provider_runtime(
             .map_or(&provider.artifact_key, |retired| &retired.artifact_key);
         if !guarantor.active
             || guarantor.public_key != provider.registration_key()
-            || registration_artifact_key.public_key.get(32..)
-                != Some(guarantor.pq_public_key.as_slice())
+            || registration_artifact_key.pq_public_key() != Some(guarantor.pq_public_key.as_slice())
         {
             return Err("Aethel guarantee provider's DeFMI authority is inactive".into());
         }

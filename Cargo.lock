@@ -53,7 +53,6 @@ dependencies = [
  "aethel-types",
  "ed25519-dalek",
  "serde_json",
- "zkfmi-crypto",
 ]
 
 [[package]]
@@ -145,6 +144,7 @@ name = "aethel-obligation-wallet"
 version = "0.1.0"
 dependencies = [
  "aethel-types",
+ "ed25519-dalek",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

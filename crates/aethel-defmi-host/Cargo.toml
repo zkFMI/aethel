@@ -8,6 +8,9 @@ description = "Aethel-owned application runtime for the generic DeFMI consensus 
 
 [dependencies]
 aethel-types.workspace = true
+# The DeFMI host binds provider keys to the participant registry's hybrid
+# keys, so it requires the hybrid provider suite.
+aethel-provider-sdk = { workspace = true, features = ["hybrid"] }
 aethel-core.workspace = true
 aethel-deccp = { path = "../aethel-deccp" }
 aethel-dekyx = { path = "../aethel-dekyx" }

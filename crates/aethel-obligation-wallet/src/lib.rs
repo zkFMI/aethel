@@ -18,20 +18,192 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use zkfmi_crypto::{
-    hybrid::signature::HybridVerifier,
-    key::{KeyId, KeyPurpose, KeyRecord},
-    suite::{Suite, SuiteId},
-    traits::{Signer, Verifier},
-};
 
 use aethel_types::{
-    digest, id_key, valid_time, valid_window, Commitment, EncodingError, Identifier, ZERO,
+    digest, id_key, is_verifying_key, valid_time, valid_window, verify_key_signature, Commitment,
+    EncodingError, Identifier, MAX_UNIX_TIME, ZERO,
+};
+
+#[cfg(feature = "hybrid")]
+use zkfmi_crypto::{
+    hybrid::signature::HybridVerifier,
+    key::{KeyPurpose, KeyRecord},
+    suite::{Suite, SuiteId},
+    traits::Verifier,
 };
 
 const PAYMENT_DOMAIN: &[u8] = b"AETHEL:OBLIGOR-PAYMENT:v1";
 const WALLET_DOMAIN: &[u8] = b"AETHEL:OBLIGATION-WALLET:v1";
-const PAYMENT_SUITE: Suite = Suite::new(SuiteId::Ed25519MlDsa65);
+/// The hybrid payment suite; both components are always required.
+#[cfg(feature = "hybrid")]
+pub const PAYMENT_SUITE: Suite = Suite::new(SuiteId::Ed25519MlDsa65);
+
+/// The key an obligor signs payments with, in either of two suites: an
+/// Ed25519 key by default, or (feature `hybrid`) a zkfmi-crypto hybrid
+/// record bound to the obligor's participant id.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PaymentKey {
+    Ed25519 {
+        public_key: [u8; 32],
+        key_id: String,
+        key_version: u32,
+        not_before: u64,
+        not_after: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revoked_at: Option<u64>,
+    },
+    #[cfg(feature = "hybrid")]
+    Hybrid(KeyRecord),
+}
+
+impl PaymentKey {
+    pub fn key_id(&self) -> &str {
+        match self {
+            Self::Ed25519 { key_id, .. } => key_id,
+            #[cfg(feature = "hybrid")]
+            Self::Hybrid(record) => record.key_id.as_str(),
+        }
+    }
+
+    pub fn key_version(&self) -> u32 {
+        match self {
+            Self::Ed25519 { key_version, .. } => *key_version,
+            #[cfg(feature = "hybrid")]
+            Self::Hybrid(record) => record.key_version,
+        }
+    }
+
+    /// The full public key the suite verifies with.
+    pub fn public_key(&self) -> Vec<u8> {
+        match self {
+            Self::Ed25519 { public_key, .. } => public_key.to_vec(),
+            #[cfg(feature = "hybrid")]
+            Self::Hybrid(record) => record.public_key.clone(),
+        }
+    }
+
+    /// Ends the key: nothing signed under it is accepted from `at` on.
+    pub fn revoke(&mut self, at: u64) {
+        match self {
+            Self::Ed25519 { revoked_at, .. } => *revoked_at = Some(at),
+            #[cfg(feature = "hybrid")]
+            Self::Hybrid(record) => record.revoked_at = Some(at),
+        }
+    }
+
+    /// Well formed and the obligor's: a hybrid record must carry the
+    /// obligor's commitment as its participant id and the settlement purpose.
+    fn validate(&self, obligor_commitment: &Commitment) -> Result<(), WalletError> {
+        match self {
+            Self::Ed25519 {
+                public_key,
+                key_id,
+                key_version,
+                not_before,
+                not_after,
+                revoked_at,
+            } => {
+                let _ = obligor_commitment;
+                if !is_verifying_key(public_key)
+                    || key_id.is_empty()
+                    || key_id.len() > 128
+                    || key_id.chars().any(char::is_control)
+                    || *key_version == 0
+                    || !valid_window(*not_before, *not_after)
+                    || revoked_at.is_some_and(|at| at == 0 || at > MAX_UNIX_TIME)
+                {
+                    return Err(WalletError::InvalidAuthorization);
+                }
+                Ok(())
+            }
+            #[cfg(feature = "hybrid")]
+            Self::Hybrid(record) => {
+                record
+                    .validate()
+                    .map_err(|_| WalletError::InvalidAuthorization)?;
+                if record.suite != PAYMENT_SUITE
+                    || record.purpose != KeyPurpose::SettlementInstruction
+                    || record.participant_id.as_str() != id_key(obligor_commitment)
+                {
+                    return Err(WalletError::InvalidAuthorization);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn valid_at(&self, now: u64) -> Result<(), WalletError> {
+        match self {
+            Self::Ed25519 {
+                not_before,
+                not_after,
+                revoked_at,
+                ..
+            } => {
+                if now < *not_before || now > *not_after || revoked_at.is_some_and(|at| now >= at) {
+                    return Err(WalletError::OutsideValidityWindow);
+                }
+                Ok(())
+            }
+            #[cfg(feature = "hybrid")]
+            Self::Hybrid(record) => record
+                .valid_at(now)
+                .map_err(|_| WalletError::OutsideValidityWindow),
+        }
+    }
+
+    fn verify(&self, statement: &Commitment, signature: &[u8]) -> Result<(), WalletError> {
+        match self {
+            Self::Ed25519 { public_key, .. } => {
+                verify_key_signature(public_key, statement, signature)
+                    .map_err(|_| WalletError::InvalidSignature)
+            }
+            #[cfg(feature = "hybrid")]
+            Self::Hybrid(record) => HybridVerifier
+                .verify(
+                    KeyPurpose::SettlementInstruction,
+                    &record.public_key,
+                    statement,
+                    signature,
+                )
+                .map_err(|_| WalletError::InvalidSignature),
+        }
+    }
+}
+
+/// A handle that signs payments under one [`PaymentKey`].
+pub trait PaymentSigner {
+    fn public_key(&self) -> Vec<u8>;
+    fn sign(&self, statement: &Commitment) -> Result<Vec<u8>, WalletError>;
+}
+
+impl PaymentSigner for ed25519_dalek::SigningKey {
+    fn public_key(&self) -> Vec<u8> {
+        self.verifying_key().to_bytes().to_vec()
+    }
+
+    fn sign(&self, statement: &Commitment) -> Result<Vec<u8>, WalletError> {
+        Ok(ed25519_dalek::Signer::sign(self, statement)
+            .to_bytes()
+            .to_vec())
+    }
+}
+
+#[cfg(feature = "hybrid")]
+impl PaymentSigner for zkfmi_crypto::hybrid::signature::HybridSigner {
+    fn public_key(&self) -> Vec<u8> {
+        zkfmi_crypto::traits::Signer::public_key(self)
+    }
+
+    fn sign(&self, statement: &Commitment) -> Result<Vec<u8>, WalletError> {
+        if zkfmi_crypto::traits::Signer::suite(self) != PAYMENT_SUITE {
+            return Err(WalletError::InvalidSignature);
+        }
+        zkfmi_crypto::traits::Signer::sign(self, KeyPurpose::SettlementInstruction, statement)
+            .map_err(|_| WalletError::InvalidSignature)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -117,7 +289,7 @@ pub struct PreAuthorization {
     pub obligor_commitment: Commitment,
     pub payee_commitment: Commitment,
     pub settlement_asset_id: Identifier,
-    pub payment_key: KeyRecord,
+    pub payment_key: PaymentKey,
     pub per_payment_ceiling: u64,
     pub period_ceiling: u64,
     pub period_seconds: u64,
@@ -142,16 +314,7 @@ impl PreAuthorization {
         {
             return Err(WalletError::InvalidAuthorization);
         }
-        self.payment_key
-            .validate()
-            .map_err(|_| WalletError::InvalidAuthorization)?;
-        if self.payment_key.suite != PAYMENT_SUITE
-            || self.payment_key.purpose != KeyPurpose::SettlementInstruction
-            || self.payment_key.participant_id.as_str() != id_key(&self.obligor_commitment)
-        {
-            return Err(WalletError::InvalidAuthorization);
-        }
-        Ok(())
+        self.payment_key.validate(&self.obligor_commitment)
     }
 
     fn permits(&self, payment: &PaymentRequest, now: u64) -> Result<(), WalletError> {
@@ -166,9 +329,7 @@ impl PreAuthorization {
         if now < self.valid_from || now > self.valid_until {
             return Err(WalletError::OutsideValidityWindow);
         }
-        self.payment_key
-            .valid_at(now)
-            .map_err(|_| WalletError::OutsideValidityWindow)?;
+        self.payment_key.valid_at(now)?;
         if payment.units > self.per_payment_ceiling {
             return Err(WalletError::ExceedsAuthorization);
         }
@@ -223,30 +384,25 @@ pub struct SigningRequest {
     pub payment: PaymentRequest,
     pub statement: Commitment,
     pub created_at: u64,
-    pub payment_key: KeyRecord,
+    pub payment_key: PaymentKey,
 }
 
 impl SigningRequest {
     /// Signs the request with the obligor's key. Kept here so a caller with
     /// the key in hand produces exactly the form [`ObligationWallet::enqueue`]
     /// verifies; a remote signer returns the same structure.
-    pub fn sign(self, signer: &dyn Signer) -> Result<SignedPayment, WalletError> {
+    pub fn sign(self, signer: &dyn PaymentSigner) -> Result<SignedPayment, WalletError> {
         if self.payment.statement()? != self.statement
-            || signer.suite() != self.payment_key.suite
-            || signer.public_key() != self.payment_key.public_key
-            || self.payment_key.suite != PAYMENT_SUITE
-            || self.payment_key.purpose != KeyPurpose::SettlementInstruction
+            || signer.public_key() != self.payment_key.public_key()
             || self.payment_key.valid_at(self.created_at).is_err()
         {
             return Err(WalletError::InvalidSignature);
         }
         Ok(SignedPayment {
             payment: self.payment,
-            key_id: self.payment_key.key_id,
-            key_version: self.payment_key.key_version,
-            signature: signer
-                .sign(KeyPurpose::SettlementInstruction, &self.statement)
-                .map_err(|_| WalletError::InvalidSignature)?,
+            key_id: self.payment_key.key_id().to_owned(),
+            key_version: self.payment_key.key_version(),
+            signature: signer.sign(&self.statement)?,
         })
     }
 }
@@ -255,7 +411,7 @@ impl SigningRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SignedPayment {
     pub payment: PaymentRequest,
-    pub key_id: KeyId,
+    pub key_id: String,
     pub key_version: u32,
     pub signature: Vec<u8>,
 }
@@ -269,19 +425,14 @@ impl SignedPayment {
         let statement = self.payment.statement()?;
         authorization.validate()?;
         authorization.permits(&self.payment, now)?;
-        if self.key_id != authorization.payment_key.key_id
-            || self.key_version != authorization.payment_key.key_version
+        if self.key_id != authorization.payment_key.key_id()
+            || self.key_version != authorization.payment_key.key_version()
         {
             return Err(WalletError::InvalidSignature);
         }
-        HybridVerifier
-            .verify(
-                KeyPurpose::SettlementInstruction,
-                &authorization.payment_key.public_key,
-                &statement,
-                &self.signature,
-            )
-            .map_err(|_| WalletError::InvalidSignature)?;
+        authorization
+            .payment_key
+            .verify(&statement, &self.signature)?;
         Ok(statement)
     }
 }
@@ -440,10 +591,7 @@ impl ObligationWallet {
         {
             return Err(WalletError::AuthorizationMismatch);
         }
-        authorization
-            .payment_key
-            .valid_at(now)
-            .map_err(|_| WalletError::OutsideValidityWindow)?;
+        authorization.payment_key.valid_at(now)?;
         let key = id_key(&authorization.authorization_id);
         if self.authorizations.contains_key(&key) {
             return Err(WalletError::Replay);
@@ -846,11 +994,7 @@ impl From<EncodingError> for WalletError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zkfmi_crypto::{
-        backend::{Ed25519Signer, MlDsa65Signer},
-        hybrid::signature::HybridSigner,
-        key::{KeyId, ParticipantId},
-    };
+    use ed25519_dalek::SigningKey;
 
     fn id(byte: u8) -> [u8; 32] {
         [byte; 32]
@@ -882,27 +1026,25 @@ mod tests {
         }
     }
 
+    fn payment_key(not_before: u64, not_after: u64, revoked_at: Option<u64>) -> PaymentKey {
+        PaymentKey::Ed25519 {
+            public_key: payment_signer().verifying_key().to_bytes(),
+            key_id: "aethel-obligor-payment-test-v1".into(),
+            key_version: 1,
+            not_before,
+            not_after,
+            revoked_at,
+        }
+    }
+
     fn authorization() -> PreAuthorization {
-        let signer = payment_signer();
         PreAuthorization {
             authorization_id: id(30),
             stream_id: id(20),
             obligor_commitment: id(21),
             payee_commitment: id(22),
             settlement_asset_id: id(23),
-            payment_key: KeyRecord {
-                participant_id: ParticipantId::new(id_key(&id(21))).unwrap(),
-                key_id: KeyId::new("aethel-obligor-payment-test-v1").unwrap(),
-                suite: PAYMENT_SUITE,
-                key_version: 1,
-                purpose: KeyPurpose::SettlementInstruction,
-                public_key: signer.public_key(),
-                not_before: 1,
-                not_after: 20_000,
-                revoked_at: None,
-                rotation_proof: None,
-                dekyx_binding: None,
-            },
+            payment_key: payment_key(1, 20_000, None),
             per_payment_ceiling: 40,
             period_ceiling: 80,
             period_seconds: 1_000,
@@ -911,18 +1053,12 @@ mod tests {
         }
     }
 
-    fn payment_signer() -> HybridSigner {
-        HybridSigner::new(
-            Ed25519Signer::from_seed(&id(7)),
-            MlDsa65Signer::from_seed(&id(8)),
-        )
+    fn payment_signer() -> SigningKey {
+        SigningKey::from_bytes(&id(7))
     }
 
-    fn attacker_signer() -> HybridSigner {
-        HybridSigner::new(
-            Ed25519Signer::from_seed(&id(9)),
-            MlDsa65Signer::from_seed(&id(10)),
-        )
+    fn attacker_signer() -> SigningKey {
+        SigningKey::from_bytes(&id(9))
     }
 
     fn wallet() -> ObligationWallet {
@@ -1128,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn authorization_pins_a_hybrid_key_to_the_schedule_obligor() {
+    fn authorization_pins_a_key_to_the_schedule_obligor_and_its_window() {
         let retry = RetryPolicy {
             max_attempts: 3,
             base_delay_seconds: 10,
@@ -1138,49 +1274,53 @@ mod tests {
 
         let mut wrong_obligor = authorization();
         wrong_obligor.obligor_commitment = id(44);
-        wrong_obligor.payment_key.participant_id =
-            ParticipantId::new(id_key(&wrong_obligor.obligor_commitment)).unwrap();
         assert_eq!(
             new_wallet().add_authorization(wrong_obligor, 1),
             Err(WalletError::AuthorizationMismatch)
         );
 
-        let mut wrong_participant = authorization();
-        wrong_participant.payment_key.participant_id =
-            ParticipantId::new("another-obligor").unwrap();
+        let mut unversioned = authorization();
+        unversioned.payment_key = PaymentKey::Ed25519 {
+            public_key: payment_signer().verifying_key().to_bytes(),
+            key_id: "aethel-obligor-payment-test-v1".into(),
+            key_version: 0,
+            not_before: 1,
+            not_after: 20_000,
+            revoked_at: None,
+        };
         assert_eq!(
-            new_wallet().add_authorization(wrong_participant, 1),
+            new_wallet().add_authorization(unversioned, 1),
             Err(WalletError::InvalidAuthorization)
         );
 
-        let mut wrong_purpose = authorization();
-        wrong_purpose.payment_key.purpose = KeyPurpose::Quote;
+        let mut unnamed = authorization();
+        unnamed.payment_key = PaymentKey::Ed25519 {
+            public_key: payment_signer().verifying_key().to_bytes(),
+            key_id: String::new(),
+            key_version: 1,
+            not_before: 1,
+            not_after: 20_000,
+            revoked_at: None,
+        };
         assert_eq!(
-            new_wallet().add_authorization(wrong_purpose, 1),
-            Err(WalletError::InvalidAuthorization)
-        );
-
-        let mut wrong_suite = authorization();
-        wrong_suite.payment_key.suite = Suite::new(SuiteId::MlDsa65);
-        assert_eq!(
-            new_wallet().add_authorization(wrong_suite, 1),
+            new_wallet().add_authorization(unnamed, 1),
             Err(WalletError::InvalidAuthorization)
         );
 
         let mut not_yet_valid = authorization();
-        not_yet_valid.payment_key.not_before = 2;
+        not_yet_valid.payment_key = payment_key(2, 20_000, None);
         assert_eq!(
             new_wallet().add_authorization(not_yet_valid, 1),
             Err(WalletError::OutsideValidityWindow)
         );
         let mut expired = authorization();
-        expired.payment_key.not_after = 2;
+        expired.payment_key = payment_key(1, 1, None);
         assert_eq!(
             new_wallet().add_authorization(expired, 2),
             Err(WalletError::OutsideValidityWindow)
         );
         let mut revoked = authorization();
-        revoked.payment_key.revoked_at = Some(1);
+        revoked.payment_key = payment_key(1, 20_000, Some(1));
         assert_eq!(
             new_wallet().add_authorization(revoked, 1),
             Err(WalletError::OutsideValidityWindow)
@@ -1192,7 +1332,7 @@ mod tests {
             .get_mut(&id_key(&id(30)))
             .unwrap()
             .payment_key
-            .revoked_at = Some(50);
+            .revoke(50);
         assert_eq!(
             unavailable.prepare(1, &id(30), id(1), 50),
             Err(WalletError::OutsideValidityWindow)
@@ -1200,7 +1340,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_registered_key_and_both_signature_components_are_accepted() {
+    fn only_the_registered_key_and_an_intact_signature_are_accepted() {
         let mut wallet = wallet();
         let request = wallet.prepare(1, &id(30), id(1), 50).unwrap();
         assert_eq!(
@@ -1210,11 +1350,9 @@ mod tests {
         let authorization = wallet.authorizations.get(&id_key(&id(30))).unwrap().clone();
         let forged = SignedPayment {
             payment: request.payment.clone(),
-            key_id: authorization.payment_key.key_id.clone(),
-            key_version: authorization.payment_key.key_version,
-            signature: attacker_signer()
-                .sign(KeyPurpose::SettlementInstruction, &request.statement)
-                .unwrap(),
+            key_id: authorization.payment_key.key_id().to_owned(),
+            key_version: authorization.payment_key.key_version(),
+            signature: PaymentSigner::sign(&attacker_signer(), &request.statement).unwrap(),
         };
         assert_eq!(
             wallet.enqueue(forged, 50),
@@ -1222,8 +1360,8 @@ mod tests {
         );
 
         let signed = request.sign(&payment_signer()).unwrap();
-        assert_eq!(signed.signature.len(), 64 + 3_309);
-        for at in [0, 64] {
+        assert_eq!(signed.signature.len(), 64);
+        for at in [0, 63] {
             let mut altered = signed.clone();
             altered.signature[at] ^= 1;
             assert_eq!(
@@ -1244,7 +1382,7 @@ mod tests {
             Err(WalletError::InvalidSignature)
         );
         let mut wrong_id = signed.clone();
-        wrong_id.key_id = KeyId::new("another-key").unwrap();
+        wrong_id.key_id = "another-key".into();
         assert_eq!(
             wrong_id.verify(&authorization, 50),
             Err(WalletError::InvalidSignature)
@@ -1260,7 +1398,7 @@ mod tests {
     #[test]
     fn retry_and_restore_reuse_the_exact_randomized_signed_wire() {
         let mut authorization = authorization();
-        authorization.payment_key.not_after = 51;
+        authorization.payment_key = payment_key(1, 51, None);
         let mut wallet = ObligationWallet::new(
             schedule(),
             RetryPolicy {
@@ -1273,8 +1411,9 @@ mod tests {
         wallet.add_authorization(authorization, 1).unwrap();
         let request = wallet.prepare(1, &id(30), id(1), 50).unwrap();
         let first = request.clone().sign(&payment_signer()).unwrap();
-        let resigned = request.sign(&payment_signer()).unwrap();
-        assert_ne!(first.signature, resigned.signature);
+        // Whatever the suite produces on a second signing (Ed25519 repeats
+        // the bytes, a hybrid suite randomizes them), the queue keeps and
+        // resends the wire it accepted first.
         let first_wire = serde_json::to_vec(&first).unwrap();
         assert_eq!(
             wallet.enqueue(first.clone(), 50),
@@ -1284,7 +1423,11 @@ mod tests {
             wallet.enqueue(first.clone(), 500),
             Ok(EnqueueOutcome::Duplicate)
         );
-        assert_eq!(wallet.enqueue(resigned, 500), Err(WalletError::Replay));
+        // The same payment id with any other wire is a replay, refused before
+        // the signature is even looked at.
+        let mut replay = first.clone();
+        replay.signature.push(0);
+        assert_eq!(wallet.enqueue(replay, 500), Err(WalletError::Replay));
 
         let snapshot = wallet.snapshot().unwrap();
         let mut restored = ObligationWallet::restore(&snapshot).unwrap();
@@ -1321,7 +1464,7 @@ mod tests {
             .get_mut(&id_key(&id(30)))
             .unwrap()
             .payment_key
-            .revoked_at = Some(50);
+            .revoke(50);
         assert!(
             ObligationWallet::restore(&serde_json::to_string(&invalid_history).unwrap()).is_err()
         );

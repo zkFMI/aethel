@@ -325,8 +325,11 @@ fn signed_decision(
         .iter()
         .map(|key| &key.artifact_key)
         .chain(std::iter::once(&provider.artifact_key))
-        .find(|key| key.public_key[..32] == assessor.verifying_key().to_bytes())
-        .map_or(1, |key| key.key_version);
+        .find(|key| {
+            key.public_key(&assessor.verifying_key().to_bytes())[..32]
+                == assessor.verifying_key().to_bytes()
+        })
+        .map_or(1, |key| key.key_version());
     sign_artifact(&mut decision, assessor, generation);
     decision
 }
@@ -1105,8 +1108,18 @@ fn rejected_hybrid_rotation_preserves_the_entire_provider_book() {
         provider(2, &old, &[ProviderCapability::CreditAssessor], None),
     );
     let before = book.clone();
+    fn hybrid_mut(
+        key: &mut aethel_core::aethel_provider_sdk::ArtifactKey,
+    ) -> &mut zkfmi_crypto::key::KeyRecord {
+        match key {
+            aethel_core::aethel_provider_sdk::ArtifactKey::Hybrid(record) => record,
+            aethel_core::aethel_provider_sdk::ArtifactKey::Ed25519 { .. } => {
+                panic!("the fixture is hybrid")
+            }
+        }
+    }
     let mut request = provider_rotation(2, &next, &next, 70, 0, 46);
-    request.next_artifact_key.participant_id =
+    hybrid_mut(&mut request.next_artifact_key).participant_id =
         zkfmi_crypto::key::ParticipantId::new("wrong-participant").unwrap();
     request
         .sign_possession(&provider_fixture::signer(&next))
@@ -1141,7 +1154,7 @@ fn rejected_hybrid_rotation_preserves_the_entire_provider_book() {
         MlDsa65Signer::from_seed(&old.to_bytes().map(|byte| byte.wrapping_add(73))),
     );
     let mut request = provider_rotation(2, &next, &next, 70, 0, 46);
-    request.next_artifact_key.public_key = reused_pq.public_key();
+    hybrid_mut(&mut request.next_artifact_key).public_key = reused_pq.public_key();
     request.sign_possession(&reused_pq).unwrap();
     assert_eq!(
         book.rotate_provider_key(request, 46),

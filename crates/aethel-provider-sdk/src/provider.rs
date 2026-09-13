@@ -3,88 +3,12 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use aethel_types::{
-    digest, id_key, is_verifying_key, valid_window, Commitment, GuaranteeAuthority, Identifier,
+    digest, is_verifying_key, valid_window, Commitment, GuaranteeAuthority, Identifier,
     MAX_UNIX_TIME, ZERO,
 };
 
+use crate::keys::{ArtifactKey, ArtifactSigner, SigningPurpose};
 use crate::ProviderError;
-use zkfmi_crypto::{
-    hybrid::signature::HybridVerifier,
-    key::{KeyPurpose, KeyRecord},
-    suite::{Suite, SuiteId},
-    traits::{Signer, Verifier},
-};
-
-/// The closed provider wire suite; both components are always required.
-pub const PROVIDER_SIGNATURE_SUITE: Suite = Suite::new(SuiteId::Ed25519MlDsa65);
-
-fn validate_artifact_key(key: &KeyRecord) -> Result<(), ProviderError> {
-    key.validate()
-        .map_err(|_| ProviderError::InvalidProviderKey)?;
-    if key.suite != PROVIDER_SIGNATURE_SUITE
-        || key.purpose != KeyPurpose::Attestation
-        || key.rotation_proof.is_some()
-    {
-        return Err(ProviderError::InvalidProviderKey);
-    }
-    let classical = key.public_key[..32]
-        .try_into()
-        .map_err(|_| ProviderError::InvalidProviderKey)?;
-    if !is_verifying_key(&classical) {
-        return Err(ProviderError::InvalidProviderKey);
-    }
-    Ok(())
-}
-
-/// Lifecycle metadata is excluded so archived integrity survives retirement.
-fn signature_message(
-    provider_id: &Identifier,
-    key: &KeyRecord,
-    statement: &Commitment,
-) -> Result<Commitment, ProviderError> {
-    validate_artifact_key(key)?;
-    let mut binding = key.clone();
-    binding.revoked_at = None;
-    binding.rotation_proof = None;
-    Ok(digest(
-        b"AETHEL:PROVIDER-HYBRID-ARTIFACT:v2",
-        &(provider_id, binding, statement),
-    )?)
-}
-
-/// Sign with an independently provisioned hybrid handle and enrolled metadata.
-/// Never derive PQ secret material from a public classical key.
-pub fn sign_provider_statement(
-    signer: &dyn Signer,
-    key: &KeyRecord,
-    provider_id: &Identifier,
-    statement: &Commitment,
-) -> Result<Vec<u8>, ProviderError> {
-    if signer.suite() != PROVIDER_SIGNATURE_SUITE || signer.public_key() != key.public_key {
-        return Err(ProviderError::InvalidProviderKey);
-    }
-    let message = signature_message(provider_id, key, statement)?;
-    signer
-        .sign(KeyPurpose::Attestation, &message)
-        .map_err(|_| ProviderError::InvalidSignature)
-}
-
-fn verify_signature(
-    provider_id: &Identifier,
-    key: &KeyRecord,
-    statement: &Commitment,
-    signature: &[u8],
-) -> Result<(), ProviderError> {
-    let message = signature_message(provider_id, key, statement)?;
-    HybridVerifier
-        .verify(
-            KeyPurpose::Attestation,
-            &key.public_key,
-            &message,
-            signature,
-        )
-        .map_err(|_| ProviderError::InvalidSignature)
-}
 
 const PROVIDER_DOMAIN: &[u8] = b"AETHEL:PROVIDER:v1";
 const PROVIDER_KEY_ROTATION_DOMAIN: &[u8] = b"AETHEL:PROVIDER-KEY-ROTATION:v1";
@@ -121,7 +45,7 @@ pub enum ProviderStatus {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RetiredProviderKey {
     pub public_key: [u8; 32],
-    pub artifact_key: KeyRecord,
+    pub artifact_key: ArtifactKey,
     pub retired_at: u64,
 }
 
@@ -142,7 +66,7 @@ pub struct ProviderDefinition {
     pub participant_id: Identifier,
     pub capabilities: BTreeSet<ProviderCapability>,
     pub public_key: [u8; 32],
-    pub artifact_key: KeyRecord,
+    pub artifact_key: ArtifactKey,
     pub policy_registry_digest: Commitment,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guarantee_authority: Option<GuaranteeAuthority>,
@@ -160,9 +84,8 @@ impl ProviderDefinition {
         if self.sequence != 0
             || self.status != ProviderStatus::Active
             || !self.retired_keys.is_empty()
-            || self.artifact_key.key_version != 1
-            || self.artifact_key.revoked_at.is_some()
-            || self.artifact_key.rotation_proof.is_some()
+            || self.artifact_key.key_version() != 1
+            || self.artifact_key.revoked_at().is_some()
         {
             return Err(ProviderError::InvalidProvider);
         }
@@ -188,21 +111,23 @@ impl ProviderDefinition {
             return Err(ProviderError::InvalidProviderKey);
         }
         self.validate_key_binding(&self.artifact_key, &self.public_key)?;
-        if self.artifact_key.key_version as usize != self.retired_keys.len() + 1 {
+        if self.artifact_key.key_version() as usize != self.retired_keys.len() + 1 {
             return Err(ProviderError::InvalidProviderKey);
         }
         let mut keys = BTreeSet::from([self.public_key]);
-        let mut pq_keys = BTreeSet::from([self.artifact_key.public_key[32..].to_vec()]);
-        let mut key_ids = BTreeSet::from([self.artifact_key.key_id.clone()]);
+        let mut records: Vec<&ArtifactKey> = vec![&self.artifact_key];
         let mut last_retired_at = 0;
         for (index, retired) in self.retired_keys.iter().enumerate() {
             self.validate_key_binding(&retired.artifact_key, &retired.public_key)?;
             if !is_verifying_key(&retired.public_key) {
                 return Err(ProviderError::InvalidProviderKey);
             }
-            if retired.artifact_key.key_version as usize != index + 1
-                || !pq_keys.insert(retired.artifact_key.public_key[32..].to_vec())
-                || !key_ids.insert(retired.artifact_key.key_id.clone())
+            let reused = records
+                .iter()
+                .any(|record| record.shares_component(&retired.artifact_key));
+            records.push(&retired.artifact_key);
+            if retired.artifact_key.key_version() as usize != index + 1
+                || reused
                 || !keys.insert(retired.public_key)
                 || retired.retired_at < last_retired_at
                 || retired.retired_at == 0
@@ -249,13 +174,11 @@ impl ProviderDefinition {
 
     fn validate_key_binding(
         &self,
-        key: &KeyRecord,
+        key: &ArtifactKey,
         classical: &[u8; 32],
     ) -> Result<(), ProviderError> {
-        validate_artifact_key(key)?;
-        if key.public_key[..32] != classical[..]
-            || key.participant_id.as_str() != id_key(&self.participant_id)
-        {
+        key.validate()?;
+        if !key.bound_to(classical, &self.participant_id) {
             return Err(ProviderError::InvalidProviderKey);
         }
         Ok(())
@@ -273,10 +196,14 @@ impl ProviderDefinition {
         {
             return Err(ProviderError::MissingProviderCapability);
         }
-        self.artifact_key
-            .valid_at(now)
-            .map_err(|_| ProviderError::InvalidProviderKey)?;
-        verify_signature(&self.provider_id, &self.artifact_key, statement, signature)
+        self.artifact_key.valid_at(now)?;
+        self.artifact_key.verify(
+            &self.public_key,
+            &self.provider_id,
+            SigningPurpose::Attestation,
+            statement,
+            signature,
+        )
     }
 
     /// Integrity verification for previously accepted state only. This never
@@ -287,13 +214,22 @@ impl ProviderDefinition {
         signature: &[u8],
     ) -> Result<(), ProviderError> {
         self.validate()?;
-        for key in self
+        for (classical, key) in self
             .retired_keys
             .iter()
-            .map(|retired| &retired.artifact_key)
-            .chain(std::iter::once(&self.artifact_key))
+            .map(|retired| (&retired.public_key, &retired.artifact_key))
+            .chain(std::iter::once((&self.public_key, &self.artifact_key)))
         {
-            if verify_signature(&self.provider_id, key, statement, signature).is_ok() {
+            if key
+                .verify(
+                    classical,
+                    &self.provider_id,
+                    SigningPurpose::Attestation,
+                    statement,
+                    signature,
+                )
+                .is_ok()
+            {
                 return Ok(());
             }
         }
@@ -313,7 +249,7 @@ pub struct RotateProviderKey {
     pub operation_id: Identifier,
     pub provider_id: Identifier,
     pub next_public_key: [u8; 32],
-    pub next_artifact_key: KeyRecord,
+    pub next_artifact_key: ArtifactKey,
     pub expected_sequence: u64,
     pub rotated_at: u64,
     pub signature: Vec<u8>,
@@ -330,10 +266,10 @@ impl RotateProviderKey {
         if !is_verifying_key(&self.next_public_key) {
             return Err(ProviderError::InvalidProviderKey);
         }
-        validate_artifact_key(&self.next_artifact_key)?;
-        if self.next_artifact_key.public_key[..32] != self.next_public_key[..]
-            || self.next_artifact_key.revoked_at.is_some()
-            || self.next_artifact_key.rotation_proof.is_some()
+        self.next_artifact_key.validate()?;
+        if self.next_artifact_key.public_key(&self.next_public_key)[..32]
+            != self.next_public_key[..]
+            || self.next_artifact_key.revoked_at().is_some()
         {
             return Err(ProviderError::InvalidProviderKey);
         }
@@ -343,35 +279,34 @@ impl RotateProviderKey {
     }
 
     /// Produce the next key's possession proof under the rotation purpose.
-    pub fn sign_possession(&mut self, signer: &dyn Signer) -> Result<Commitment, ProviderError> {
+    pub fn sign_possession(
+        &mut self,
+        signer: &dyn ArtifactSigner,
+    ) -> Result<Commitment, ProviderError> {
         let statement = self.statement()?;
-        if signer.suite() != PROVIDER_SIGNATURE_SUITE
-            || signer.public_key() != self.next_artifact_key.public_key
-        {
+        if signer.public_key() != self.next_artifact_key.public_key(&self.next_public_key) {
             return Err(ProviderError::InvalidProviderKey);
         }
-        let message = signature_message(&self.provider_id, &self.next_artifact_key, &statement)?;
-        self.signature = signer
-            .sign(KeyPurpose::KeyRotation, &message)
-            .map_err(|_| ProviderError::InvalidSignature)?;
+        let message = self.next_artifact_key.message(
+            &self.provider_id,
+            SigningPurpose::KeyRotation,
+            &statement,
+        )?;
+        self.signature = signer.sign(SigningPurpose::KeyRotation, &message)?;
         Ok(statement)
     }
 
     /// Proof of possession: the request must be signed by the next key.
     pub fn verify_possession(&self) -> Result<Commitment, ProviderError> {
         let statement = self.statement()?;
-        self.next_artifact_key
-            .valid_at(self.rotated_at)
-            .map_err(|_| ProviderError::InvalidProviderKey)?;
-        let message = signature_message(&self.provider_id, &self.next_artifact_key, &statement)?;
-        HybridVerifier
-            .verify(
-                KeyPurpose::KeyRotation,
-                &self.next_artifact_key.public_key,
-                &message,
-                &self.signature,
-            )
-            .map_err(|_| ProviderError::InvalidSignature)?;
+        self.next_artifact_key.valid_at(self.rotated_at)?;
+        self.next_artifact_key.verify(
+            &self.next_public_key,
+            &self.provider_id,
+            SigningPurpose::KeyRotation,
+            &statement,
+            &self.signature,
+        )?;
         Ok(statement)
     }
 }

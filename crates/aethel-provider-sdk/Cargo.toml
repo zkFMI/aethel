@@ -8,9 +8,12 @@ description = "Open provider plug-in contract for Aethel: capabilities, signed a
 
 [features]
 test-support = []
+# Hybrid Ed25519 + ML-DSA-65 provider keys through zkfmi-crypto. Off by default:
+# a deployment without zkFMI signs with Ed25519 alone.
+hybrid = ["dep:zkfmi-crypto"]
 
 [dependencies]
-zkfmi-crypto.workspace = true
+zkfmi-crypto = { workspace = true, optional = true }
 aethel-types.workspace = true
 ed25519-dalek.workspace = true
 serde.workspace = true

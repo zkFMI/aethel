@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use aethel::obligation_wallet::PaymentKey;
 use aethel::prelude::*;
 use aethel::protocol::{SettlementRail, SubjectKind};
 use aethel::servicing::DueInstallment;
@@ -22,13 +23,6 @@ use aethel_rail_attested::{
     SettlementAttestation,
 };
 use ed25519_dalek::SigningKey;
-use zkfmi_crypto::{
-    backend::{Ed25519Signer, MlDsa65Signer},
-    hybrid::signature::HybridSigner,
-    key::{KeyId, KeyPurpose, KeyRecord, ParticipantId},
-    suite::{Suite, SuiteId},
-    traits::Signer as _,
-};
 
 fn sign_artifact<A: aethel_provider_sdk::SignedArtifact>(
     artifact: &mut A,
@@ -50,26 +44,18 @@ fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&id(seed))
 }
 
-fn obligation_signer() -> HybridSigner {
-    HybridSigner::new(
-        Ed25519Signer::from_seed(&id(21)),
-        MlDsa65Signer::from_seed(&id(121)),
-    )
+fn obligation_signer() -> SigningKey {
+    SigningKey::from_bytes(&id(121))
 }
 
-fn obligation_key(signer: &HybridSigner) -> KeyRecord {
-    KeyRecord {
-        participant_id: ParticipantId::new(id_key(&id(21))).unwrap(),
-        key_id: KeyId::new("aethel-obligor-payment-e2e-v1").unwrap(),
-        suite: Suite::new(SuiteId::Ed25519MlDsa65),
+fn obligation_key(signer: &SigningKey) -> PaymentKey {
+    PaymentKey::Ed25519 {
+        public_key: signer.verifying_key().to_bytes(),
+        key_id: "aethel-obligor-payment-e2e-v1".into(),
         key_version: 1,
-        purpose: KeyPurpose::SettlementInstruction,
-        public_key: signer.public_key(),
         not_before: 1,
         not_after: 50_001,
         revoked_at: None,
-        rotation_proof: None,
-        dekyx_binding: None,
     }
 }
 

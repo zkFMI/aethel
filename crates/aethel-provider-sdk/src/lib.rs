@@ -28,6 +28,7 @@
 mod artifacts;
 mod contract;
 mod error;
+mod keys;
 mod provider;
 mod stream;
 
@@ -40,10 +41,12 @@ pub use artifacts::{
 };
 pub use contract::{sign_artifact, ProviderRegistry, SignedArtifact};
 pub use error::ProviderError;
+#[cfg(feature = "hybrid")]
+pub use keys::PROVIDER_SIGNATURE_SUITE;
+pub use keys::{sign_provider_statement, ArtifactKey, ArtifactSigner, SigningPurpose};
 pub use provider::{
-    sign_provider_statement, ProviderCapability, ProviderDefinition, ProviderStatus,
-    RegisterProvider, RetiredProviderKey, RotateProviderKey, SetProviderStatus,
-    PROVIDER_SIGNATURE_SUITE,
+    ProviderCapability, ProviderDefinition, ProviderStatus, RegisterProvider, RetiredProviderKey,
+    RotateProviderKey, SetProviderStatus,
 };
 pub use stream::{RegisterStream, StreamState, StreamStatus, StreamTransition};
 
@@ -268,6 +271,87 @@ mod tests {
         );
     }
     #[test]
+    #[allow(irrefutable_let_patterns)]
+    fn a_key_signs_only_inside_its_window_and_for_its_own_purpose() {
+        let key = SigningKey::from_bytes(&id(101));
+        let mut provider = definition(&key, &[ProviderCapability::CreditAssessor]);
+        provider.artifact_key = test_support::ed25519_key_record(&key, 1);
+        let mut artifact = decision();
+        let statement = super::sign_artifact(
+            &mut artifact,
+            &test_support::ed25519_signer(&key),
+            &provider.artifact_key,
+        )
+        .unwrap();
+        assert_eq!(
+            provider.verify_new_signature(&statement, &artifact.signature, 100),
+            Ok(())
+        );
+        // A rotation possession proof is not an artifact signature.
+        let rotation_message = provider
+            .artifact_key
+            .message(
+                &provider.provider_id,
+                SigningPurpose::KeyRotation,
+                &statement,
+            )
+            .unwrap();
+        let as_rotation = ed25519_dalek::Signer::sign(&key, &rotation_message)
+            .to_bytes()
+            .to_vec();
+        assert_eq!(
+            provider.verify_new_signature(&statement, &as_rotation, 100),
+            Err(ProviderError::InvalidSignature)
+        );
+        let lifecycle = |edit: &dyn Fn(&mut ArtifactKey)| {
+            let mut edited = provider.clone();
+            edit(&mut edited.artifact_key);
+            registry(edited).verify_artifact(&artifact, 100)
+        };
+        assert_eq!(
+            lifecycle(&|key| {
+                if let ArtifactKey::Ed25519 { revoked_at, .. } = key {
+                    *revoked_at = Some(100);
+                }
+            }),
+            Err(ProviderError::InvalidProviderKey)
+        );
+        assert_eq!(
+            lifecycle(&|key| {
+                if let ArtifactKey::Ed25519 { not_after, .. } = key {
+                    *not_after = 99;
+                }
+            }),
+            Err(ProviderError::InvalidProviderKey)
+        );
+        assert_eq!(
+            lifecycle(&|key| {
+                if let ArtifactKey::Ed25519 { not_before, .. } = key {
+                    *not_before = 101;
+                }
+            }),
+            Err(ProviderError::InvalidProviderKey)
+        );
+        let mut revoked = provider.clone();
+        if let ArtifactKey::Ed25519 { revoked_at, .. } = &mut revoked.artifact_key {
+            *revoked_at = Some(100);
+        }
+        assert_eq!(
+            revoked.verify_recorded_signature(&statement, &artifact.signature),
+            Ok(())
+        );
+    }
+
+    #[cfg(feature = "hybrid")]
+    fn hybrid_mut(key: &mut ArtifactKey) -> &mut zkfmi_crypto::key::KeyRecord {
+        match key {
+            ArtifactKey::Hybrid(record) => record,
+            ArtifactKey::Ed25519 { .. } => panic!("fixture is hybrid"),
+        }
+    }
+
+    #[cfg(feature = "hybrid")]
+    #[test]
     fn hybrid_components_metadata_and_clock_are_mandatory() {
         use zkfmi_crypto::{
             key::KeyId,
@@ -310,13 +394,13 @@ mod tests {
             Err(ProviderError::InvalidSignature)
         );
         let mut changed_key = provider.clone();
-        changed_key.artifact_key.key_id = KeyId::new("substituted-key").unwrap();
+        hybrid_mut(&mut changed_key.artifact_key).key_id = KeyId::new("substituted-key").unwrap();
         assert_eq!(
             registry(changed_key).verify_artifact(&artifact, 100),
             Err(ProviderError::InvalidSignature)
         );
         let mut revoked = provider.clone();
-        revoked.artifact_key.revoked_at = Some(100);
+        hybrid_mut(&mut revoked.artifact_key).revoked_at = Some(100);
         assert_eq!(
             registry(revoked.clone()).verify_artifact(&artifact, 100),
             Err(ProviderError::InvalidProviderKey)
@@ -326,26 +410,28 @@ mod tests {
             Ok(())
         );
         let mut expired = provider.clone();
-        expired.artifact_key.not_after = 100;
+        hybrid_mut(&mut expired.artifact_key).not_after = 100;
         assert_eq!(
             registry(expired).verify_artifact(&artifact, 100),
             Err(ProviderError::InvalidProviderKey)
         );
         let mut future = provider.clone();
-        future.artifact_key.not_before = 101;
+        hybrid_mut(&mut future.artifact_key).not_before = 101;
         assert_eq!(
             registry(future).verify_artifact(&artifact, 100),
             Err(ProviderError::InvalidProviderKey)
         );
         let mut classical = provider.clone();
-        classical.artifact_key.suite = Suite::new(SuiteId::Ed25519);
-        classical.artifact_key.public_key.truncate(32);
+        hybrid_mut(&mut classical.artifact_key).suite = Suite::new(SuiteId::Ed25519);
+        hybrid_mut(&mut classical.artifact_key)
+            .public_key
+            .truncate(32);
         assert_eq!(
             classical.validate_initial(),
             Err(ProviderError::InvalidProviderKey)
         );
         let mut wrong_purpose = provider.clone();
-        wrong_purpose.artifact_key.purpose = zkfmi_crypto::key::KeyPurpose::Quote;
+        hybrid_mut(&mut wrong_purpose.artifact_key).purpose = zkfmi_crypto::key::KeyPurpose::Quote;
         assert_eq!(
             wrong_purpose.validate_initial(),
             Err(ProviderError::InvalidProviderKey)

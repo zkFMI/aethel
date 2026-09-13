@@ -15,7 +15,9 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-aethel-provider-sdk = { workspace = true, features = ["test-support"] }
+# The rotation tests exercise the hybrid suite as well as Ed25519; the crate
+# itself needs neither zkfmi-crypto nor the feature.
+aethel-provider-sdk = { workspace = true, features = ["test-support", "hybrid"] }
 zkfmi-crypto = { workspace = true, features = ["test-support"] }
 ed25519-dalek.workspace = true
 hex.workspace = true

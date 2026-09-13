@@ -6,9 +6,14 @@ license.workspace = true
 publish = false
 description = "Obligor-side schedule projection, bounded pre-authorization, signing requests, durable outbound queue, and receipt reconciliation"
 
+[features]
+# Hybrid Ed25519 + ML-DSA-65 payment keys through zkfmi-crypto. Off by default.
+hybrid = ["dep:zkfmi-crypto"]
+
 [dependencies]
 aethel-types.workspace = true
+ed25519-dalek.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-zkfmi-crypto.workspace = true
+zkfmi-crypto = { workspace = true, optional = true }

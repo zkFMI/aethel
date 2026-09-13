@@ -20,4 +20,3 @@ aethel-provider-sdk = { workspace = true, features = ["test-support"] }
 aethel-rail-attested.workspace = true
 ed25519-dalek.workspace = true
 serde_json.workspace = true
-zkfmi-crypto.workspace = true

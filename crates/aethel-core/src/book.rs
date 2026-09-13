@@ -116,11 +116,7 @@ impl AethelBook {
         if now < request.provider.valid_from || now > request.provider.valid_until {
             return Err(AethelError::OutsideValidityWindow);
         }
-        request
-            .provider
-            .artifact_key
-            .valid_at(now)
-            .map_err(|_| AethelError::InvalidProviderKey)?;
+        request.provider.artifact_key.valid_at(now)?;
         let key = id_key(&request.provider.provider_id);
         if self.providers.contains_key(&key) {
             return Err(AethelError::DuplicateProvider);
@@ -156,22 +152,15 @@ impl AethelBook {
         if provider
             .signing_keys()
             .any(|key| key == request.next_public_key)
-            || request.next_artifact_key.key_version
-                != provider
-                    .artifact_key
-                    .key_version
-                    .checked_add(1)
-                    .ok_or(AethelError::ArithmeticOverflow)?
-            || request.next_artifact_key.participant_id != provider.artifact_key.participant_id
+            || !provider
+                .artifact_key
+                .valid_successor(&request.next_artifact_key)
             || provider
                 .retired_keys
                 .iter()
                 .map(|key| &key.artifact_key)
                 .chain(std::iter::once(&provider.artifact_key))
-                .any(|key| {
-                    key.key_id == request.next_artifact_key.key_id
-                        || key.public_key[32..] == request.next_artifact_key.public_key[32..]
-                })
+                .any(|key| key.shares_component(&request.next_artifact_key))
         {
             return Err(AethelError::InvalidProviderKey);
         }

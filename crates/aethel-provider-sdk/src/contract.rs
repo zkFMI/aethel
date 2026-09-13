@@ -10,13 +10,12 @@
 
 use std::collections::BTreeMap;
 
-use zkfmi_crypto::{key::KeyRecord, traits::Signer};
-
 use aethel_types::{id_key, Commitment, Identifier};
 
 use crate::{
-    CreditDecision, DefaultAttestation, FundingQuote, GuaranteeCommitment, GuaranteeRelease,
-    ProviderCapability, ProviderDefinition, ProviderError, RegisterStream, StreamTransition,
+    ArtifactKey, ArtifactSigner, CreditDecision, DefaultAttestation, FundingQuote,
+    GuaranteeCommitment, GuaranteeRelease, ProviderCapability, ProviderDefinition, ProviderError,
+    RegisterStream, StreamTransition,
 };
 
 /// An artifact one provider signs under one capability.
@@ -94,8 +93,8 @@ signed_artifact!(
 /// malformed artifact is never signed.
 pub fn sign_artifact<A: SignedArtifact>(
     artifact: &mut A,
-    signer: &dyn Signer,
-    key: &KeyRecord,
+    signer: &dyn ArtifactSigner,
+    key: &ArtifactKey,
 ) -> Result<Commitment, ProviderError> {
     let statement = artifact.statement()?;
     artifact.set_signature(crate::sign_provider_statement(

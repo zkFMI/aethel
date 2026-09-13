@@ -1935,10 +1935,14 @@ pub(super) fn sign_provider_artifact<A: SignedArtifact>(
         .iter()
         .map(|key| &key.artifact_key)
         .chain(std::iter::once(&provider.artifact_key))
-        .find(|key| key.public_key[..32] == signer.verifying_key().to_bytes())
+        .find(|key| {
+            key.pq_public_key().is_some()
+                && key.public_key(&signer.verifying_key().to_bytes())[..32]
+                    == signer.verifying_key().to_bytes()
+        })
         .unwrap_or(&provider.artifact_key);
     let signing_record =
-        provider_fixture::key_record(signer, provider.participant_id, key.key_version);
+        provider_fixture::key_record(signer, provider.participant_id, key.key_version());
     aethel_provider_sdk::sign_artifact(
         artifact,
         &provider_fixture::signer(signer),
