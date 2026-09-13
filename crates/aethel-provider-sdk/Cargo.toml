@@ -12,10 +12,6 @@ test-support = []
 [dependencies]
 zkfmi-crypto.workspace = true
 aethel-types.workspace = true
-# DeKYX is the only credential layer. A credential-issuer provider vouches for
-# a DeKYX issuer key, so the SDK carries that request type and nothing else
-# about identity.
-dekyx-core.workspace = true
 ed25519-dalek.workspace = true
 serde.workspace = true
 thiserror.workspace = true

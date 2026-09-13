@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use aethel_types::{
-    digest, id_key, is_verifying_key, valid_window, Commitment, Identifier, MAX_UNIX_TIME, ZERO,
+    digest, id_key, is_verifying_key, valid_window, Commitment, GuaranteeAuthority, Identifier,
+    MAX_UNIX_TIME, ZERO,
 };
 
 use crate::ProviderError;
@@ -100,9 +101,9 @@ pub enum ProviderCapability {
     Guarantor,
     LiquidityProvider,
     Servicer,
-    /// Vouches for a DeKYX issuer key (see `RegisterCredentialIssuer`) without
+    /// Vouches for the issuer key a qualification port trusts, without
     /// becoming the credit assessor or guarantor for any line credentialed
-    /// under it. The credentials themselves are DeKYX objects.
+    /// under it. The credentials themselves belong to that port.
     CredentialIssuer,
 }
 
@@ -124,11 +125,12 @@ pub struct RetiredProviderKey {
     pub retired_at: u64,
 }
 
-/// One capability-bearing endpoint operated by a verified DeFMI participant.
+/// One capability-bearing endpoint operated by a verified participant.
 ///
-/// `defmi_guarantor_id` links only the guarantee capability to DeFMI's
-/// authoritative facility book.  It is deliberately optional for assessors,
-/// credential issuers, stream attestors, liquidity providers, and servicers.
+/// `guarantee_authority` links only the guarantee capability to the identity
+/// the guarantee rail knows the provider by (DeFMI's guarantor record, a bank's
+/// guarantee line). It is deliberately absent for assessors, credential
+/// issuers, stream attestors, liquidity providers, and servicers.
 ///
 /// `public_key` is the key that signs new artifacts. `retired_keys` lists, in
 /// rotation order, every earlier key; `sequence` counts rotations and status
@@ -142,7 +144,8 @@ pub struct ProviderDefinition {
     pub public_key: [u8; 32],
     pub artifact_key: KeyRecord,
     pub policy_registry_digest: Commitment,
-    pub defmi_guarantor_id: Option<Identifier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guarantee_authority: Option<GuaranteeAuthority>,
     pub valid_from: u64,
     pub valid_until: u64,
     pub sequence: u64,
@@ -211,9 +214,9 @@ impl ProviderDefinition {
         }
         match (
             self.capabilities.contains(&ProviderCapability::Guarantor),
-            self.defmi_guarantor_id,
+            self.guarantee_authority,
         ) {
-            (true, Some(id)) if id != ZERO => Ok(()),
+            (true, Some(authority)) if authority.is_well_formed() => Ok(()),
             (true, _) => Err(ProviderError::MissingGuaranteeAuthority),
             (false, Some(_)) => Err(ProviderError::InvalidProvider),
             (false, None) => Ok(()),
@@ -227,9 +230,9 @@ impl ProviderDefinition {
             && self.capabilities.contains(&capability)
     }
 
-    /// The key the provider was registered with. An application that bound
-    /// another identity record to that key at registration (DeFMI's guarantor
-    /// record) compares against this rather than the rotating current key.
+    /// The key the provider was registered with. A rail that bound another
+    /// identity record to that key at registration (DeFMI's guarantor record)
+    /// compares against this rather than the rotating current key.
     pub fn registration_key(&self) -> [u8; 32] {
         self.retired_keys
             .first()

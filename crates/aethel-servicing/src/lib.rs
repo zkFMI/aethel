@@ -548,7 +548,7 @@ mod tests {
             public_key: key.verifying_key().to_bytes(),
             artifact_key: aethel_provider_sdk::test_support::key_record(key, id(byte + 40), 1),
             policy_registry_digest: id(byte + 80),
-            defmi_guarantor_id: None,
+            guarantee_authority: None,
             valid_from: 1,
             valid_until: 100_000,
             sequence: 0,

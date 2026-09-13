@@ -47,6 +47,7 @@ dependencies = [
  "aethel-distribution",
  "aethel-obligation-wallet",
  "aethel-provider-sdk",
+ "aethel-rail-attested",
  "aethel-servicing",
  "aethel-tokenization",
  "aethel-types",
@@ -59,10 +60,8 @@ dependencies = [
 name = "aethel-core"
 version = "0.1.0"
 dependencies = [
- "aethel-dekyx",
  "aethel-provider-sdk",
  "aethel-types",
- "dekyx-core",
  "ed25519-dalek",
  "hex",
  "rand_core 0.6.4",
@@ -114,10 +113,16 @@ dependencies = [
 name = "aethel-dekyx"
 version = "0.1.0"
 dependencies = [
+ "aethel-core",
+ "aethel-provider-sdk",
+ "aethel-types",
  "dekyx-core",
  "ed25519-dalek",
+ "hex",
  "rand_core 0.6.4",
  "serde",
+ "serde_json",
+ "thiserror 1.0.69",
  "zkfmi-crypto",
 ]
 
@@ -148,12 +153,25 @@ name = "aethel-provider-sdk"
 version = "0.1.0"
 dependencies = [
  "aethel-types",
- "dekyx-core",
  "ed25519-dalek",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "zkfmi-crypto",
+]
+
+[[package]]
+name = "aethel-rail-attested"
+version = "0.1.0"
+dependencies = [
+ "aethel-core",
+ "aethel-provider-sdk",
+ "aethel-types",
+ "ed25519-dalek",
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
 ]
 
 [[package]]

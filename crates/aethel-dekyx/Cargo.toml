@@ -3,13 +3,21 @@ name = "aethel-dekyx"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-rust-version = "1.85"
+publish = false
+description = "DeKYX as Aethel's qualification port: issuer registry, revocation lists and anonymous presentations"
 
 [dependencies]
+aethel-types.workspace = true
+aethel-provider-sdk.workspace = true
+aethel-core.workspace = true
 dekyx-core.workspace = true
 serde.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
+aethel-provider-sdk = { workspace = true, features = ["test-support"] }
 zkfmi-crypto = { workspace = true, features = ["test-support"] }
 ed25519-dalek.workspace = true
 rand_core.workspace = true
+serde_json.workspace = true
+hex.workspace = true

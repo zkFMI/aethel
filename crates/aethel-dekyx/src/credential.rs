@@ -1,13 +1,15 @@
-//! What a credential-issuer provider submits. The credentials, issuer keys,
-//! revocation lists, and presentations are DeKYX objects; Aethel only records
-//! which provider vouches for which DeKYX issuer key epoch.
+//! What a credential-issuer provider submits to the DeKYX port. The
+//! credentials, issuer keys, revocation lists, and presentations are DeKYX
+//! objects; Aethel only records which provider vouches for which issuer key
+//! epoch, and verifies that provider's capability and signature.
 
 use dekyx_core::{IssuerDefinition, RevocationStatusList};
 use serde::{Deserialize, Serialize};
 
+use aethel_provider_sdk::{ProviderCapability, ProviderError, SignedArtifact};
 use aethel_types::{digest, Commitment, Identifier, ZERO};
 
-use crate::ProviderError;
+use crate::DeKyxPortError;
 
 const CREDENTIAL_ISSUER_DOMAIN: &[u8] = b"AETHEL:CREDENTIAL-ISSUER:v1";
 const CREDENTIAL_STATUS_DOMAIN: &[u8] = b"AETHEL:CREDENTIAL-STATUS:v1";
@@ -35,13 +37,37 @@ pub struct RegisterCredentialIssuer {
 
 impl RegisterCredentialIssuer {
     pub fn statement(&self) -> Result<Commitment, ProviderError> {
-        if self.operation_id == ZERO || self.issuer.issuer_id != self.provider_id {
-            return Err(ProviderError::InvalidCredentialIssuer);
+        if self.operation_id == ZERO
+            || self.issuer.issuer_id != self.provider_id
+            || self.issuer.validate().is_err()
+        {
+            return Err(ProviderError::InvalidProvider);
         }
-        self.issuer.validate().map_err(ProviderError::Credential)?;
         let mut unsigned = self.clone();
         unsigned.signature.clear();
         Ok(digest(CREDENTIAL_ISSUER_DOMAIN, &unsigned)?)
+    }
+}
+
+impl SignedArtifact for RegisterCredentialIssuer {
+    fn capability(&self) -> ProviderCapability {
+        ProviderCapability::CredentialIssuer
+    }
+
+    fn provider_id(&self) -> Identifier {
+        self.provider_id
+    }
+
+    fn statement(&self) -> Result<Commitment, ProviderError> {
+        RegisterCredentialIssuer::statement(self)
+    }
+
+    fn signature(&self) -> &[u8] {
+        &self.signature
+    }
+
+    fn set_signature(&mut self, signature: Vec<u8>) {
+        self.signature = signature;
     }
 }
 
@@ -55,13 +81,11 @@ pub struct PublishCredentialStatus {
 }
 
 impl PublishCredentialStatus {
-    pub fn statement(&self) -> Result<Commitment, ProviderError> {
+    pub fn statement(&self) -> Result<Commitment, DeKyxPortError> {
         if self.operation_id == ZERO {
-            return Err(ProviderError::InvalidCredentialStatus);
+            return Err(DeKyxPortError::InvalidCredentialStatus);
         }
-        self.status_list
-            .statement_digest()
-            .map_err(ProviderError::Credential)?;
-        Ok(digest(CREDENTIAL_STATUS_DOMAIN, self)?)
+        self.status_list.statement_digest()?;
+        digest(CREDENTIAL_STATUS_DOMAIN, self).map_err(|_| DeKyxPortError::InvalidCredentialStatus)
     }
 }

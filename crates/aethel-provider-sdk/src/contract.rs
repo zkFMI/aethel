@@ -16,8 +16,7 @@ use aethel_types::{id_key, Commitment, Identifier};
 
 use crate::{
     CreditDecision, DefaultAttestation, FundingQuote, GuaranteeCommitment, GuaranteeRelease,
-    ProviderCapability, ProviderDefinition, ProviderError, RegisterCredentialIssuer,
-    RegisterStream, StreamTransition,
+    ProviderCapability, ProviderDefinition, ProviderError, RegisterStream, StreamTransition,
 };
 
 /// An artifact one provider signs under one capability.
@@ -87,11 +86,6 @@ signed_artifact!(
 signed_artifact!(
     DefaultAttestation,
     ProviderCapability::Servicer,
-    provider_id
-);
-signed_artifact!(
-    RegisterCredentialIssuer,
-    ProviderCapability::CredentialIssuer,
     provider_id
 );
 

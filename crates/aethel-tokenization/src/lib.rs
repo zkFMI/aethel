@@ -229,10 +229,10 @@ impl RegisterTokenSeries {
     }
 }
 
-/// The unit count a host opened for one Aethel issuance. The host verified
-/// the issuance zkPI, which relates the committed face value to these units;
-/// `authorization_digest` is that zkPI digest, so the authorization cannot be
-/// detached from the issuance that proved it.
+/// The unit count a host opened for one Aethel issuance. The settlement rail
+/// verified the issuance, whose instruction relates the committed face value
+/// to these units; `authorization_digest` is that instruction digest, so the
+/// authorization cannot be detached from the issuance that proved it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IssuanceAuthorization {
@@ -240,7 +240,7 @@ pub struct IssuanceAuthorization {
     pub issuance_id: Identifier,
     pub token_series_id: Identifier,
     pub series_id: Identifier,
-    pub note_id: Identifier,
+    pub receivable_reference: Identifier,
     pub face_value_commitment: Commitment,
     pub authorized_units: u64,
     pub authorization_digest: Commitment,
@@ -254,7 +254,7 @@ impl IssuanceAuthorization {
             self.issuance_id,
             self.token_series_id,
             self.series_id,
-            self.note_id,
+            self.receivable_reference,
             self.face_value_commitment,
             self.authorization_digest,
         ]
@@ -271,9 +271,9 @@ impl IssuanceAuthorization {
     pub fn bound_to(&self, issuance: &ReceivableIssuance) -> Result<(), TokenizationError> {
         if issuance.issuance_id != self.issuance_id
             || issuance.series_id != self.series_id
-            || issuance.note_id != self.note_id
+            || issuance.receivable_reference != self.receivable_reference
             || issuance.face_value_commitment != self.face_value_commitment
-            || issuance.zkpi_digest != self.authorization_digest
+            || issuance.evidence.instruction_digest != self.authorization_digest
         {
             return Err(TokenizationError::IssuanceMismatch);
         }
@@ -567,7 +567,7 @@ impl TokenizationBook {
             || self
                 .authorizations
                 .values()
-                .any(|existing| existing.note_id == authorization.note_id)
+                .any(|existing| existing.receivable_reference == authorization.receivable_reference)
         {
             return Err(TokenizationError::DuplicateAuthorization);
         }
@@ -1013,7 +1013,7 @@ impl From<EncodingError> for TokenizationError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aethel_core::dekyx_core::SubjectKind;
+    use aethel_core::{SettlementEvidence, SubjectKind};
     use aethel_core::{ReceivableStatus, SeriesPolicy};
 
     fn id(byte: u8) -> [u8; 32] {
@@ -1035,6 +1035,7 @@ mod tests {
                 subject_kind: SubjectKind::LegalEntity,
                 required_qualifications: Vec::new(),
                 accepted_issuer_namespace_digest: None,
+                accepted_stream_kind: None,
                 allow_secondary_transfer,
                 eligibility_policy_digest: id(37),
                 claim_policy_digest: id(38),
@@ -1070,7 +1071,7 @@ mod tests {
             issuance_id: id(91),
             request_id: id(50),
             series_id: id(34),
-            note_id: id(92),
+            receivable_reference: id(92),
             owner_commitment: id(93),
             face_value_commitment: id(94),
             before_stream_state_version: 1,
@@ -1080,8 +1081,12 @@ mod tests {
             credit_decision_id: None,
             guarantee_id: None,
             funding_quote_id: None,
-            relation_proof_digest: id(98),
-            zkpi_digest: id(99),
+            evidence: SettlementEvidence {
+                rail_id: id(90),
+                instruction_digest: id(99),
+                settlement_digest: id(98),
+                proof_digest: None,
+            },
             issued_at: 50,
         }
     }
@@ -1092,7 +1097,7 @@ mod tests {
             issuance_id: id(91),
             token_series_id: id(60),
             series_id: id(34),
-            note_id: id(92),
+            receivable_reference: id(92),
             face_value_commitment: id(94),
             authorized_units: units,
             authorization_digest: id(99),
@@ -1185,17 +1190,17 @@ mod tests {
         let mut second = authorization(500);
         second.operation_id = id(71);
         second.issuance_id = id(81);
-        second.note_id = id(82);
+        second.receivable_reference = id(82);
         let mut other = issuance();
         other.issuance_id = id(81);
-        other.note_id = id(82);
+        other.receivable_reference = id(82);
         assert_eq!(
             book.authorize_issuance(second.clone(), &other, 50),
             Err(TokenizationError::SupplyExceedsAuthorization)
         );
         second.authorized_units = 400;
         let mut detached = other.clone();
-        detached.zkpi_digest = id(3);
+        detached.evidence.instruction_digest = id(3);
         assert_eq!(
             book.authorize_issuance(second.clone(), &detached, 50),
             Err(TokenizationError::IssuanceMismatch)

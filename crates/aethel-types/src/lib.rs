@@ -6,10 +6,20 @@
 //! untrusted wire values before it changes state: a validity window and an
 //! Ed25519 signature over a statement digest.
 //!
+//! It also carries the rail-neutral records every port speaks: settlement
+//! evidence, guarantee and funding backings, and the qualification vocabulary
+//! (see [`SettlementEvidence`], [`GuaranteeBacking`], [`SubjectBinding`]).
+//!
 //! Everything here is pure. A value that passes these checks is well formed,
 //! not yet authorized; authorization is the calling crate's decision.
 
 #![forbid(unsafe_code)]
+
+mod rail;
+mod subject;
+
+pub use rail::{FundingBacking, GuaranteeAuthority, GuaranteeBacking, RailId, SettlementEvidence};
+pub use subject::{Qualification, QualificationRequest, SubjectBinding, SubjectKind};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::Serialize;

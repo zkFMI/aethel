@@ -4,16 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Streaming-receivable protocol state for Aethel on DeFMI"
+description = "Streaming-receivable protocol state for Aethel; settlement and qualification reached through ports"
 
 [dependencies]
 aethel-types.workspace = true
 aethel-provider-sdk.workspace = true
-# DeKYX is the independent identity and qualification layer. These are sibling
-# workspaces under mvp/; a remote test run must transfer mvp/dekyx next to
-# mvp/qomm (see the Makefile remote-test target).
-dekyx-core.workspace = true
-dekyx-aethel = { package = "aethel-dekyx", path = "../aethel-dekyx" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

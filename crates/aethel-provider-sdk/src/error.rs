@@ -1,4 +1,3 @@
-use dekyx_core::DeKyxError;
 use thiserror::Error;
 
 use aethel_types::{EncodingError, SignatureError};
@@ -16,7 +15,7 @@ pub enum ProviderError {
     InvalidProviderKey,
     #[error("provider signature is invalid")]
     InvalidSignature,
-    #[error("guarantee-capable provider has no DeFMI guarantee authority")]
+    #[error("guarantee-capable provider names no guarantee authority at a rail")]
     MissingGuaranteeAuthority,
     #[error("provider is unknown")]
     UnknownProvider,
@@ -38,12 +37,12 @@ pub enum ProviderError {
     InvalidFundingQuote,
     #[error("default attestation is invalid")]
     InvalidDefaultAttestation,
-    #[error("credential issuer registration is invalid")]
-    InvalidCredentialIssuer,
-    #[error("credential status publication is invalid")]
-    InvalidCredentialStatus,
-    #[error("DeKYX rejected the subject evidence: {0}")]
-    Credential(DeKyxError),
+    #[error("guarantee backing is invalid")]
+    InvalidGuaranteeBacking,
+    #[error("funding backing is invalid")]
+    InvalidFundingBacking,
+    #[error("settlement evidence is invalid")]
+    InvalidSettlementEvidence,
     #[error("arithmetic overflow")]
     ArithmeticOverflow,
 }

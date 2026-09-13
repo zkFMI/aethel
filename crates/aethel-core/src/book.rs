@@ -1,25 +1,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use dekyx_aethel::AethelDeKyxAdapter;
-use dekyx_core::{
-    AnonymousPresentation, DeKyxError, IssuerDirectory, PresentationContext, PresentationLedger,
-};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use aethel_provider_sdk::{ProviderError, ProviderRegistry};
 
 use crate::{
-    digest, id_key, subject::binding_is_well_formed, ConfidentialArtifact,
-    ConfidentialSubjectBinding, CreditDecision, DefaultAttestation, FundingQuote, GuaranteeClaim,
-    GuaranteeCommitment, GuaranteeRelease, GuaranteeStatus, Identifier, ProviderCapability,
-    ProviderDefinition, ProviderStatus, PublishCredentialStatus, ReceivableIssuance,
-    ReceivableSeries, ReceivableStatus, RegisterCredentialIssuer, RegisterProvider, RegisterSeries,
+    digest, id_key,
+    ports::{
+        evidence_names_rail, ClaimContext, FundingBackingContext, GuaranteeBackingContext,
+        IssuanceContext, QualificationPort, ReleaseContext, SettlementRail,
+    },
+    ConfidentialArtifact, ConfidentialSubjectBinding, CreditDecision, DefaultAttestation,
+    FundingQuote, GuaranteeClaim, GuaranteeCommitment, GuaranteeRelease, GuaranteeStatus,
+    Identifier, ProviderCapability, ProviderDefinition, ProviderStatus, QualificationRequest,
+    ReceivableIssuance, ReceivableSeries, ReceivableStatus, RegisterProvider, RegisterSeries,
     RegisterStream, RetiredProviderKey, RotateProviderKey, SetProviderStatus, StreamState,
     StreamTransition, ZERO,
 };
 
-const BOOK_DOMAIN: &[u8] = b"AETHEL:BOOK:v1";
+const BOOK_DOMAIN: &[u8] = b"AETHEL:BOOK:v2";
+const PRESENTATION_USE_DOMAIN: &[u8] = b"AETHEL:PRESENTATION-USE:v1";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -28,18 +29,17 @@ pub struct RegisteredStream {
     pub state: StreamState,
 }
 
-/// Canonical Aethel protocol state.  Asset title and money remain in DeFMI;
-/// this book stores only streaming-receivable semantics and cross-layer IDs.
+/// Canonical Aethel protocol state.  Asset title and money remain at the
+/// settlement rail; this book stores only streaming-receivable semantics,
+/// rail references and digests.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AethelBook {
     pub providers: BTreeMap<String, ProviderDefinition>,
     pub streams: BTreeMap<String, RegisteredStream>,
-    pub series: BTreeMap<String, ReceivableSeries>,
-    /// DeKYX issuer key epochs and revocation lists vouched for by
-    /// credential-issuer providers. Owned by DeKYX; Aethel only persists it.
-    #[serde(default, skip_serializing_if = "IssuerDirectory::is_empty")]
-    pub credential_issuers: IssuerDirectory,
+        pub series: BTreeMap<String, ReceivableSeries>,
+    /// Who stands behind each anonymous line, as the qualification port
+    /// reported it. Keyed by the line's request id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub confidential_subjects: BTreeMap<String, ConfidentialSubjectBinding>,
     pub credit_decisions: BTreeMap<String, CreditDecision>,
@@ -54,11 +54,13 @@ pub struct AethelBook {
     pub used_operations: BTreeSet<String>,
     pub used_provider_nonces: BTreeSet<String>,
     pub used_allocation_nullifiers: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub used_subject_nullifiers: BTreeSet<String>,
-    /// DeKYX replay ledger: one presentation context per scope pseudonym.
-    #[serde(default, skip_serializing_if = "PresentationLedger::is_empty")]
-    pub consumed_presentations: PresentationLedger,
+    /// Every (line, artifact) pair a presentation was accepted for. A second
+    /// presentation for the same artifact on the same line is a replay,
+    /// whichever port produced it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub used_presentations: BTreeSet<String>,
 }
 
 impl AethelBook {
@@ -77,9 +79,8 @@ impl AethelBook {
             && self.used_operations.is_empty()
             && self.used_provider_nonces.is_empty()
             && self.used_allocation_nullifiers.is_empty()
-            && self.used_subject_nullifiers.is_empty()
-            && self.credential_issuers.is_empty()
-            && self.consumed_presentations.is_empty()
+                        && self.used_subject_nullifiers.is_empty()
+            && self.used_presentations.is_empty()
     }
 
     pub fn confidential_subject(
@@ -290,8 +291,12 @@ impl AethelBook {
         now: u64,
     ) -> Result<[u8; 32], AethelError> {
         let statement = request.statement()?;
-        let stream = self.stream(&request.series.stream_id)?;
+                let stream = self.stream(&request.series.stream_id)?;
         if stream.state.settlement_asset_id == request.series.receivable_asset_id
+            || !request
+                .series
+                .policy
+                .admits_stream_kind(&stream.state.kind_digest)
             || now < request.series.valid_from
             || now > request.series.maturity
         {
@@ -353,84 +358,34 @@ impl AethelBook {
         Ok(statement)
     }
 
-    /// Records the DeKYX issuer key a credential-issuer provider vouches for,
-    /// or rotates that provider's issuer key to a higher epoch.
-    pub fn register_credential_issuer(
-        &mut self,
-        request: RegisterCredentialIssuer,
-        now: u64,
-    ) -> Result<[u8; 32], AethelError> {
-        let statement = request.statement()?;
-        let provider = self.active_provider(
-            &request.provider_id,
-            ProviderCapability::CredentialIssuer,
-            now,
-        )?;
-        provider.verify_new_signature(&statement, &request.signature, now)?;
-        if request.issuer.valid_from < provider.valid_from
-            || request.issuer.valid_until > provider.valid_until
-        {
-            return Err(AethelError::OutsideValidityWindow);
-        }
-        self.ensure_operation_unused(&request.operation_id)?;
-        let already_registered = self
-            .credential_issuers
-            .registry()
-            .definitions()
-            .any(|issuer| issuer.issuer_id == request.provider_id);
-        match (already_registered, request.previous_epochs_valid_until) {
-            (false, None) => self
-                .credential_issuers
-                .register_issuer(request.issuer)
-                .map_err(AethelError::Credential)?,
-            (true, Some(previous_valid_until)) => self
-                .credential_issuers
-                .rotate_key(request.issuer, previous_valid_until)
-                .map_err(AethelError::Credential)?,
-            _ => return Err(AethelError::InvalidCredentialIssuer),
-        }
-        self.consume_operation(&request.operation_id)?;
-        Ok(statement)
-    }
-
-    /// Accepts an issuer-signed revocation status list for a registered DeKYX
-    /// issuer key epoch. DeKYX enforces the signature and monotone status epoch.
-    pub fn publish_credential_status(
-        &mut self,
-        request: PublishCredentialStatus,
-        now: u64,
-    ) -> Result<[u8; 32], AethelError> {
-        let statement = request.statement()?;
-        self.ensure_operation_unused(&request.operation_id)?;
-        if request.status_list.effective_at > now {
-            return Err(AethelError::OutsideValidityWindow);
-        }
-        self.credential_issuers
-            .publish_status_list(request.status_list)
-            .map_err(AethelError::Credential)?;
-        self.consume_operation(&request.operation_id)?;
-        Ok(statement)
-    }
-
-    /// Exact DeKYX context a holder must present against for `artifact`.
-    pub fn presentation_context(
+    /// Exact request a holder must satisfy at the qualification port for
+    /// `artifact`, vouched for by the credential-issuer provider
+    /// `issuer_provider_id`.
+    pub fn qualification_request(
         &self,
         artifact: ConfidentialArtifact<'_>,
-    ) -> Result<PresentationContext, AethelError> {
-        artifact.presentation_context(self.series(&artifact.series_id())?)
+        issuer_provider_id: Identifier,
+    ) -> Result<QualificationRequest, AethelError> {
+        artifact.qualification_request(self.series(&artifact.series_id())?, issuer_provider_id)
     }
 
-    /// Atomically verifies the holder's DeKYX presentation for this exact
-    /// decision, binds or matches the anonymous line, and records the
-    /// provider-signed credit decision that uses it.
-    pub fn record_confidential_credit_decision(
+        /// Atomically verifies the holder's presentation at the qualification
+    /// port for this exact decision, binds or matches the anonymous line, and
+    /// records the provider-signed credit decision that uses it.
+    /// `issuer_provider_id` is the credential-issuer provider the presentation
+    /// claims; the port must agree.
+    pub fn record_confidential_credit_decision<Q: QualificationPort>(
         &mut self,
-        presentation: &AnonymousPresentation,
+        port: &Q,
+        issuer_provider_id: Identifier,
+        presentation: &Q::Presentation,
         decision: CreditDecision,
         now: u64,
     ) -> Result<[u8; 32], AethelError> {
         let mut next = self.clone();
         let binding = next.verify_subject_presentation(
+            port,
+            issuer_provider_id,
             presentation,
             ConfidentialArtifact::CreditDecision(&decision),
             now,
@@ -441,8 +396,11 @@ impl AethelBook {
         Ok(statement)
     }
 
-    pub fn record_guarantee(
+        /// Records a guarantor-signed commitment after `rail` has verified that
+    /// the backing it names is live and the provider's.
+    pub fn record_guarantee<R: SettlementRail>(
         &mut self,
+        rail: &R,
         guarantee: GuaranteeCommitment,
         now: u64,
     ) -> Result<[u8; 32], AethelError> {
@@ -450,22 +408,35 @@ impl AethelBook {
         let provider =
             self.active_provider(&guarantee.provider_id, ProviderCapability::Guarantor, now)?;
         provider.verify_new_signature(&statement, &guarantee.signature, now)?;
-        self.ensure_series_state(
+        let stream = self.ensure_series_state(
             &guarantee.series_id,
             guarantee.stream_state_version,
             guarantee.stream_state_root,
             now,
         )?;
+        let series = self.series(&guarantee.series_id)?;
         if guarantee.valid_until < now
             || guarantee.valid_until > provider.valid_until
-            || guarantee.valid_until > self.series(&guarantee.series_id)?.maturity
+            || guarantee.valid_until > series.maturity
+            || guarantee.backing.rail_id != rail.rail_id()
+            || provider
+                .guarantee_authority
+                .is_none_or(|authority| authority.rail_id != rail.rail_id())
             || self
                 .guarantees
                 .values()
-                .any(|existing| existing.defmi_hold_id == guarantee.defmi_hold_id)
+                .any(|existing| existing.backing == guarantee.backing)
         {
             return Err(AethelError::InvalidGuarantee);
         }
+        rail.verify_guarantee_backing(&GuaranteeBackingContext {
+            provider,
+            guarantee: &guarantee,
+            series,
+            stream: &stream.state,
+            now,
+        })
+        .map_err(|error| AethelError::Rail(error.to_string()))?;
         if let Some(decision_id) = guarantee.credit_decision_id {
             let decision = self.decision(&decision_id)?;
             if !same_request_state(
@@ -500,38 +471,46 @@ impl AethelBook {
         Ok(statement)
     }
 
-    /// Atomically binds a guarantee to the same anonymous line as its credit
-    /// decision, using a fresh DeKYX presentation for this exact guarantee.
-    pub fn record_confidential_guarantee(
+        /// Atomically binds a guarantee to the same anonymous line as its credit
+    /// decision, using a fresh presentation for this exact guarantee.
+    pub fn record_confidential_guarantee<Q: QualificationPort, R: SettlementRail>(
         &mut self,
-        presentation: &AnonymousPresentation,
+        port: &Q,
+        rail: &R,
+        issuer_provider_id: Identifier,
+        presentation: &Q::Presentation,
         guarantee: GuaranteeCommitment,
         now: u64,
     ) -> Result<[u8; 32], AethelError> {
         let mut next = self.clone();
         let binding = next.verify_subject_presentation(
+            port,
+            issuer_provider_id,
             presentation,
             ConfidentialArtifact::Guarantee(&guarantee),
             now,
         )?;
         next.bind_or_match_confidential_subject(binding, now)?;
-        let statement = next.record_guarantee(guarantee, now)?;
+        let statement = next.record_guarantee(rail, guarantee, now)?;
         *self = next;
         Ok(statement)
     }
 
-    /// The guarantor withdraws a guarantee that no issuance has bound. A bound
-    /// guarantee covers a live note and can only end through a claim.
-    pub fn release_guarantee(
+        /// The guarantor withdraws a guarantee that no issuance has bound. A bound
+    /// guarantee covers a live receivable and can only end through a claim.
+    /// `witness` must show `rail` released the backing hold.
+    pub fn release_guarantee<R: SettlementRail>(
         &mut self,
+        rail: &R,
         release: GuaranteeRelease,
+        witness: &R::Witness,
         now: u64,
     ) -> Result<[u8; 32], AethelError> {
         let statement = release.statement()?;
         let provider =
             self.active_provider(&release.provider_id, ProviderCapability::Guarantor, now)?;
         provider.verify_new_signature(&statement, &release.signature, now)?;
-        if release.released_at != now {
+        if release.released_at != now || !evidence_names_rail(rail, &release.evidence) {
             return Err(AethelError::InvalidGuaranteeRelease);
         }
         self.ensure_operation_unused(&release.operation_id)?;
@@ -539,6 +518,7 @@ impl AethelBook {
         if guarantee.provider_id != release.provider_id
             || guarantee.status != GuaranteeStatus::Available
             || guarantee.bound_issuance_id.is_some()
+            || guarantee.backing.rail_id != rail.rail_id()
         {
             return Err(AethelError::GuaranteeUnavailable);
         }
@@ -546,6 +526,19 @@ impl AethelBook {
         if self.guarantee_releases.contains_key(&key) {
             return Err(AethelError::Replay);
         }
+        let series = self.series(&guarantee.series_id)?;
+        let stream = self.stream(&series.stream_id)?;
+        rail.verify_release(
+            &ReleaseContext {
+                release: &release,
+                guarantee,
+                series,
+                stream: &stream.state,
+                now,
+            },
+            witness,
+        )
+        .map_err(|error| AethelError::Rail(error.to_string()))?;
         self.guarantees
             .get_mut(&key)
             .expect("checked guarantee")
@@ -555,8 +548,11 @@ impl AethelBook {
         Ok(statement)
     }
 
-    pub fn record_funding_quote(
+        /// Records a liquidity provider's quote after `rail` has verified that the
+    /// reservation it names is live and holds the committed advance.
+    pub fn record_funding_quote<R: SettlementRail>(
         &mut self,
+        rail: &R,
         quote: FundingQuote,
         now: u64,
     ) -> Result<[u8; 32], AethelError> {
@@ -573,17 +569,27 @@ impl AethelBook {
             quote.stream_state_root,
             now,
         )?;
-        if quote.cash_asset_id != stream.state.settlement_asset_id
+        let series = self.series(&quote.series_id)?;
+        if quote.backing.rail_id != rail.rail_id()
+            || quote.backing.asset_id != stream.state.settlement_asset_id
             || quote.valid_until < now
             || quote.valid_until > provider.valid_until
-            || quote.valid_until > self.series(&quote.series_id)?.maturity
+            || quote.valid_until > series.maturity
             || self
                 .funding_quotes
                 .values()
-                .any(|existing| existing.cash_reservation_id == quote.cash_reservation_id)
+                .any(|existing| existing.backing == quote.backing)
         {
             return Err(AethelError::InvalidFundingQuote);
         }
+        rail.verify_funding_backing(&FundingBackingContext {
+            provider,
+            quote: &quote,
+            series,
+            stream: &stream.state,
+            now,
+        })
+        .map_err(|error| AethelError::Rail(error.to_string()))?;
         if let Some(decision_id) = quote.credit_decision_id {
             let decision = self.decision(&decision_id)?;
             if !same_request_state(
@@ -630,13 +636,18 @@ impl AethelBook {
         Ok(statement)
     }
 
-    pub fn issue_receivable(
+        /// Issues one receivable unit. `witness` must be `rail`'s settlement of
+    /// exactly this issuance against the book as it stands; the book moves
+    /// only after the rail has said so.
+    pub fn issue_receivable<R: SettlementRail>(
         &mut self,
+        rail: &R,
         issuance: ReceivableIssuance,
+        witness: &R::Witness,
         now: u64,
     ) -> Result<[u8; 32], AethelError> {
         let statement = issuance.statement()?;
-        if issuance.issued_at != now {
+        if issuance.issued_at != now || !evidence_names_rail(rail, &issuance.evidence) {
             return Err(AethelError::InvalidIssuance);
         }
         self.ensure_operation_unused(&issuance.operation_id)?;
@@ -644,7 +655,7 @@ impl AethelBook {
             || self
                 .issuances
                 .values()
-                .any(|existing| existing.note_id == issuance.note_id)
+                .any(|existing| existing.receivable_reference == issuance.receivable_reference)
             || self
                 .used_allocation_nullifiers
                 .contains(&id_key(&issuance.allocation_nullifier))
@@ -666,10 +677,37 @@ impl AethelBook {
             return Err(AethelError::StaleStreamState);
         }
         self.validate_issuance_artifacts(&issuance, &series, now)?;
-
         let next_state = stream
             .state
             .valid_issuance_successor(issuance.after_pledged_commitment)?;
+        let credit = issuance
+            .credit_decision_id
+            .map(|id| self.decision(&id))
+            .transpose()?;
+        let guarantee = issuance
+            .guarantee_id
+            .map(|id| self.guarantee(&id))
+            .transpose()?;
+        let funding = issuance
+            .funding_quote_id
+            .map(|id| self.funding_quote(&id))
+            .transpose()?;
+        rail.verify_issuance(
+            &IssuanceContext {
+                issuance: &issuance,
+                series: &series,
+                stream: &stream.state,
+                after_stream: &next_state,
+                credit,
+                guarantee,
+                funding,
+                subject: self.confidential_subject(&issuance.request_id),
+                before_book_root: self.root()?,
+                now,
+            },
+            witness,
+        )
+        .map_err(|error| AethelError::Rail(error.to_string()))?;
         self.streams
             .get_mut(&stream_key)
             .expect("checked stream")
@@ -730,13 +768,21 @@ impl AethelBook {
         Ok(statement)
     }
 
-    pub fn claim_guarantee(
+        /// Consumes a bound guarantee against an attested default. `witness` must
+    /// be `rail`'s settlement that consumed the backing hold for this issuance
+    /// and paid the recovery recipient.
+    pub fn claim_guarantee<R: SettlementRail>(
         &mut self,
+        rail: &R,
         claim: GuaranteeClaim,
+        witness: &R::Witness,
         now: u64,
     ) -> Result<[u8; 32], AethelError> {
         let statement = claim.statement()?;
-        if claim.claimed_at != now || self.guarantee_claims.contains_key(&id_key(&claim.claim_id)) {
+        if claim.claimed_at != now
+            || !evidence_names_rail(rail, &claim.evidence)
+            || self.guarantee_claims.contains_key(&id_key(&claim.claim_id))
+        {
             return Err(AethelError::InvalidGuaranteeClaim);
         }
         self.ensure_operation_unused(&claim.operation_id)?;
@@ -744,6 +790,7 @@ impl AethelBook {
         if guarantee.status != GuaranteeStatus::Bound
             || guarantee.bound_issuance_id != Some(claim.issuance_id)
             || guarantee.valid_until < now
+            || guarantee.backing.rail_id != rail.rail_id()
         {
             return Err(AethelError::GuaranteeUnavailable);
         }
@@ -759,6 +806,25 @@ impl AethelBook {
         if default.stream_id != series.stream_id {
             return Err(AethelError::MismatchedArtifact);
         }
+        let stream = self.stream(&series.stream_id)?;
+        let credit = issuance
+            .credit_decision_id
+            .map(|id| self.decision(&id))
+            .transpose()?;
+        rail.verify_claim(
+            &ClaimContext {
+                claim: &claim,
+                guarantee,
+                issuance,
+                series,
+                stream: &stream.state,
+                credit,
+                before_book_root: self.root()?,
+                now,
+            },
+            witness,
+        )
+        .map_err(|error| AethelError::Rail(error.to_string()))?;
         self.guarantees
             .get_mut(&id_key(&claim.guarantee_id))
             .expect("checked guarantee")
@@ -797,15 +863,12 @@ impl AethelBook {
                 return Err(AethelError::InvalidState);
             }
         }
-        let mut subject_nullifiers = BTreeSet::new();
+                let mut subject_nullifiers = BTreeSet::new();
         for (key, binding) in &self.confidential_subjects {
-            if !binding_is_well_formed(binding) {
+            if !binding.is_well_formed() {
                 return Err(AethelError::InvalidConfidentialSubject);
             }
             let issuer = self.provider(&binding.issuer_provider_id)?;
-            self.credential_issuers
-                .issuer(&binding.issuer_provider_id, binding.issuer_key_epoch)
-                .map_err(|_| AethelError::InvalidState)?;
             if key != &id_key(&binding.request_id)
                 || !issuer
                     .capabilities
@@ -940,9 +1003,9 @@ impl AethelBook {
         let mut allocation_nullifiers = BTreeSet::new();
         for (key, issuance) in &self.issuances {
             issuance.statement()?;
-            if key != &id_key(&issuance.issuance_id)
+                        if key != &id_key(&issuance.issuance_id)
                 || !self.series.contains_key(&id_key(&issuance.series_id))
-                || !notes.insert(issuance.note_id)
+                || !notes.insert(issuance.receivable_reference)
                 || !allocation_nullifiers.insert(id_key(&issuance.allocation_nullifier))
             {
                 return Err(AethelError::InvalidState);
@@ -1091,8 +1154,9 @@ impl AethelBook {
         if self
             .used_operations
             .iter()
-            .chain(&self.used_allocation_nullifiers)
+                        .chain(&self.used_allocation_nullifiers)
             .chain(&self.used_subject_nullifiers)
+            .chain(&self.used_presentations)
             .any(|key| !valid_hex_id(key))
             || self.used_provider_nonces.iter().any(|key| {
                 key.split_once(':')
@@ -1104,52 +1168,57 @@ impl AethelBook {
         Ok(())
     }
 
-    /// Hands the presentation to DeKYX. Aethel contributes only the series
-    /// policy, the vouching provider, and the exact artifact; every credential,
-    /// key-epoch, revocation, qualification, and proof check is DeKYX's.
-    fn verify_subject_presentation(
+    /// Hands the presentation to the qualification port. Aethel contributes
+    /// only the series policy, the vouching provider and the exact artifact;
+    /// every credential, key-epoch, revocation, qualification and proof check
+    /// is the port's. The book then checks that what came back is what it
+    /// asked for, and that the transcript is new.
+    fn verify_subject_presentation<Q: QualificationPort>(
         &mut self,
-        presentation: &AnonymousPresentation,
+        port: &Q,
+        issuer_provider_id: Identifier,
+        presentation: &Q::Presentation,
         artifact: ConfidentialArtifact<'_>,
         now: u64,
     ) -> Result<ConfidentialSubjectBinding, AethelError> {
         let series = self.series(&artifact.series_id())?.clone();
-        let issuer_provider_id = presentation.credential.issuer_id;
         self.active_provider(
             &issuer_provider_id,
             ProviderCapability::CredentialIssuer,
             now,
         )?;
-        let issuer = self
-            .credential_issuers
-            .issuer(
-                &issuer_provider_id,
-                presentation.credential.issuer_key_epoch,
-            )
-            .map_err(AethelError::Credential)?
-            .clone();
-        if !issuer.active_for(series.policy.subject_kind, now) {
-            return Err(AethelError::Credential(DeKyxError::IssuerNotAuthorized));
-        }
-        if series
-            .policy
-            .accepted_issuer_namespace_digest
-            .is_some_and(|namespace| namespace != issuer.namespace_digest)
+        let request = artifact.qualification_request(&series, issuer_provider_id)?;
+        let binding = port
+            .verify(&request, presentation, now)
+            .map_err(|error| AethelError::Qualification(error.to_string()))?;
+        if !binding.is_well_formed()
+            || binding.request_id != request.request_id
+            || binding.issuer_provider_id != issuer_provider_id
+            || binding.subject_kind != series.policy.subject_kind
+            || binding.policy_digest != series.policy.eligibility_policy_digest
+            || series
+                .policy
+                .accepted_issuer_namespace_digest
+                .is_some_and(|namespace| namespace != binding.issuer_namespace_digest)
         {
             return Err(AethelError::InvalidConfidentialSubject);
         }
-        let request = artifact.eligibility_request(&series, &issuer)?;
-        let binding = AethelDeKyxAdapter {
-            directory: &self.credential_issuers,
-        }
-        .verify(&request, presentation, now)
-        .map_err(AethelError::Credential)?;
         if binding.valid_until < artifact.valid_until() {
             return Err(AethelError::MismatchedConfidentialSubject);
         }
-        self.consumed_presentations
-            .consume(&binding.subject_nullifier, &request.context())
-            .map_err(AethelError::Credential)?;
+        // One presentation per line and artifact: a re-randomized transcript
+        // of the same credential for the same artifact is a replay.
+        let use_key = digest(
+            PRESENTATION_USE_DOMAIN,
+            &(
+                binding.subject_nullifier,
+                request.artifact_digest,
+                request.challenge_nonce,
+            ),
+        )?;
+        if !self.used_presentations.insert(id_key(&use_key)) {
+            return Err(AethelError::Replay);
+        }
         Ok(binding)
     }
 
@@ -1158,7 +1227,7 @@ impl AethelBook {
         binding: ConfidentialSubjectBinding,
         now: u64,
     ) -> Result<(), AethelError> {
-        if !binding_is_well_formed(&binding) {
+                if !binding.is_well_formed() {
             return Err(AethelError::InvalidConfidentialSubject);
         }
         if binding.valid_until < now {
@@ -1236,10 +1305,16 @@ impl AethelBook {
             .ok_or(AethelError::UnknownCreditDecision)
     }
 
-    fn guarantee(&self, guarantee_id: &Identifier) -> Result<&GuaranteeCommitment, AethelError> {
+        fn guarantee(&self, guarantee_id: &Identifier) -> Result<&GuaranteeCommitment, AethelError> {
         self.guarantees
             .get(&id_key(guarantee_id))
             .ok_or(AethelError::UnknownGuarantee)
+    }
+
+    fn funding_quote(&self, quote_id: &Identifier) -> Result<&FundingQuote, AethelError> {
+        self.funding_quotes
+            .get(&id_key(quote_id))
+            .ok_or(AethelError::UnknownFundingQuote)
     }
 
     fn active_provider(
@@ -1435,7 +1510,7 @@ pub enum AethelError {
     InvalidProviderKey,
     #[error("provider signature is invalid")]
     InvalidSignature,
-    #[error("guarantee-capable provider has no DeFMI guarantee authority")]
+        #[error("guarantee-capable provider names no guarantee authority at a rail")]
     MissingGuaranteeAuthority,
     #[error("provider is unknown")]
     UnknownProvider,
@@ -1477,12 +1552,10 @@ pub enum AethelError {
     MissingConfidentialSubject,
     #[error("confidential subject binding does not match the provider artifact")]
     MismatchedConfidentialSubject,
-    #[error("credential issuer registration is invalid")]
-    InvalidCredentialIssuer,
-    #[error("credential status publication is invalid")]
-    InvalidCredentialStatus,
-    #[error("DeKYX rejected the subject evidence: {0}")]
-    Credential(DeKyxError),
+        #[error("the qualification port refused the presentation: {0}")]
+    Qualification(String),
+    #[error("the settlement rail refused the backing or witness: {0}")]
+    Rail(String),
     #[error("credit decision is unknown")]
     UnknownCreditDecision,
     #[error("guarantee commitment is invalid")]
@@ -1537,9 +1610,9 @@ impl From<ProviderError> for AethelError {
             ProviderError::InvalidGuaranteeRelease => Self::InvalidGuaranteeRelease,
             ProviderError::InvalidFundingQuote => Self::InvalidFundingQuote,
             ProviderError::InvalidDefaultAttestation => Self::InvalidDefaultAttestation,
-            ProviderError::InvalidCredentialIssuer => Self::InvalidCredentialIssuer,
-            ProviderError::InvalidCredentialStatus => Self::InvalidCredentialStatus,
-            ProviderError::Credential(error) => Self::Credential(error),
+            ProviderError::InvalidGuaranteeBacking => Self::InvalidGuarantee,
+            ProviderError::InvalidFundingBacking => Self::InvalidFundingQuote,
+            ProviderError::InvalidSettlementEvidence => Self::InvalidIssuance,
             ProviderError::ArithmeticOverflow => Self::ArithmeticOverflow,
         }
     }

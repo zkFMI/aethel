@@ -1,19 +1,25 @@
-use std::collections::BTreeSet;
+//! The book against a rail that keeps its own ledger of backings and
+//! settlements. Nothing here is zkFMI: the rail is a test double whose only
+//! job is to answer the port truthfully about what it was told exists, and to
+//! record what the book asked it to verify. The DeKYX qualification path is
+//! exercised in `aethel-dekyx`; the attested rail in `aethel-rail-attested`.
 
-use aethel_core::dekyx_core::{
-    AnonymousPresentation, Credential, CredentialIssuer, CredentialRequest, CredentialWitness,
-    DeKyxError, IssuerDefinition, IssuerStatus, Qualification, SubjectKind,
-};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::fmt;
+
 use aethel_core::{
-    AethelBook, AethelError, ConfidentialArtifact, CreditDecision, FundingQuote,
-    GuaranteeCommitment, GuaranteeRelease, GuaranteeStatus, LossLayer, ProviderCapability,
-    ProviderDefinition, ProviderStatus, PublishCredentialStatus, ReceivableIssuance,
-    ReceivableSeries, ReceivableStatus, RegisterCredentialIssuer, RegisterProvider, RegisterSeries,
-    RegisterStream, RotateProviderKey, SeriesPolicy, SetProviderStatus, StreamState, StreamStatus,
+    AethelBook, AethelError, ClaimContext, CreditDecision, FundingBacking,
+    FundingBackingContext, FundingQuote, GuaranteeAuthority, GuaranteeBacking,
+    GuaranteeBackingContext, GuaranteeClaim, GuaranteeCommitment, GuaranteeRelease,
+    GuaranteeStatus, IssuanceContext, LossLayer, ProviderCapability, ProviderDefinition,
+    ProviderStatus, RailId, ReceivableIssuance, ReceivableSeries, ReceivableStatus,
+    RegisterProvider, RegisterSeries, RegisterStream, ReleaseContext, RotateProviderKey,
+    SeriesPolicy, SetProviderStatus, SettlementEvidence, SettlementRail, StreamState,
+    StreamStatus, SubjectKind,
 };
 use aethel_provider_sdk::{test_support as provider_fixture, SignedArtifact};
 use ed25519_dalek::SigningKey;
-use rand_core::OsRng;
 
 fn sign_artifact<A: SignedArtifact>(artifact: &mut A, key: &SigningKey, generation: u32) {
     let participant = [artifact.provider_id()[0] + 40; 32];
@@ -33,6 +39,124 @@ fn signer(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&id(seed))
 }
 
+const RAIL: RailId = [0xa1; 32];
+const OTHER_RAIL: RailId = [0xa2; 32];
+const STREAM_KIND: [u8; 32] = [0x1d; 32];
+
+/// What the test rail holds: which facility/hold and reservation records are
+/// live, and which settlements it has finalized. `refuse` makes it say no to
+/// everything, so a refusal's effect on the book can be observed.
+#[derive(Default)]
+struct TestRail {
+    holds: RefCell<BTreeSet<GuaranteeBacking>>,
+    reservations: RefCell<BTreeSet<FundingBacking>>,
+    settled: RefCell<BTreeSet<[u8; 32]>>,
+    refuse: Cell<bool>,
+    verified: RefCell<Vec<&'static str>>,
+}
+
+#[derive(Debug)]
+struct Refused(&'static str);
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// The witness a test settlement carries: the settlement digest the rail
+/// finalized for exactly this action.
+struct Witness([u8; 32]);
+
+impl TestRail {
+    fn with_hold(&self, backing: GuaranteeBacking) -> &Self {
+        self.holds.borrow_mut().insert(backing);
+        self
+    }
+
+    fn with_reservation(&self, backing: FundingBacking) -> &Self {
+        self.reservations.borrow_mut().insert(backing);
+        self
+    }
+
+    fn settle(&self, digest: [u8; 32]) -> Witness {
+        self.settled.borrow_mut().insert(digest);
+        Witness(digest)
+    }
+
+    fn check(&self, what: &'static str, ok: bool) -> Result<(), Refused> {
+        self.verified.borrow_mut().push(what);
+        if self.refuse.get() {
+            return Err(Refused("rail refuses everything"));
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(Refused(what))
+        }
+    }
+}
+
+impl SettlementRail for TestRail {
+    type Witness = Witness;
+    type Error = Refused;
+
+    fn rail_id(&self) -> RailId {
+        RAIL
+    }
+
+    fn verify_guarantee_backing(
+        &self,
+        context: &GuaranteeBackingContext<'_>,
+    ) -> Result<(), Refused> {
+        let ok = self.holds.borrow().contains(&context.guarantee.backing)
+            && context
+                .provider
+                .guarantee_authority
+                .is_some_and(|authority| authority.rail_id == RAIL);
+        self.check("guarantee backing", ok)
+    }
+
+    fn verify_funding_backing(&self, context: &FundingBackingContext<'_>) -> Result<(), Refused> {
+        let ok = self.reservations.borrow().contains(&context.quote.backing);
+        self.check("funding backing", ok)
+    }
+
+    fn verify_issuance(
+        &self,
+        context: &IssuanceContext<'_>,
+        witness: &Witness,
+    ) -> Result<(), Refused> {
+        let ok = self.settled.borrow().contains(&witness.0)
+            && context.issuance.evidence.settlement_digest == witness.0
+            && context.after_stream.version == context.stream.version + 1
+            && context.before_book_root != [0; 32];
+        self.check("issuance", ok)
+    }
+
+    fn verify_release(&self, context: &ReleaseContext<'_>, witness: &Witness) -> Result<(), Refused> {
+        let ok = self.settled.borrow().contains(&witness.0)
+            && context.release.evidence.settlement_digest == witness.0;
+        self.check("release", ok)
+    }
+
+    fn verify_claim(&self, context: &ClaimContext<'_>, witness: &Witness) -> Result<(), Refused> {
+        let ok = self.settled.borrow().contains(&witness.0)
+            && context.claim.evidence.settlement_digest == witness.0
+            && context.guarantee.bound_issuance_id == Some(context.issuance.issuance_id);
+        self.check("claim", ok)
+    }
+}
+
+fn evidence(settlement: u8) -> SettlementEvidence {
+    SettlementEvidence {
+        rail_id: RAIL,
+        instruction_digest: id(settlement.wrapping_add(100)),
+        settlement_digest: id(settlement),
+        proof_digest: None,
+    }
+}
+
 fn provider(
     provider_id: u8,
     key: &SigningKey,
@@ -46,7 +170,10 @@ fn provider(
         public_key: key.verifying_key().to_bytes(),
         artifact_key: provider_fixture::key_record(key, id(provider_id + 40), 1),
         policy_registry_digest: id(provider_id + 80),
-        defmi_guarantor_id: guarantor_id.map(id),
+        guarantee_authority: guarantor_id.map(|authority| GuaranteeAuthority {
+            rail_id: RAIL,
+            authority_id: id(authority),
+        }),
         valid_from: 1,
         valid_until: 2_000,
         sequence: 0,
@@ -69,6 +196,7 @@ fn register_provider(book: &mut AethelBook, operation: u8, definition: ProviderD
 fn initial_stream() -> StreamState {
     StreamState {
         stream_id: id(20),
+        kind_digest: STREAM_KIND,
         payer_commitment: id(21),
         payee_commitment: id(22),
         settlement_asset_id: id(23),
@@ -91,33 +219,33 @@ fn register_stream(book: &mut AethelBook, attestor: &SigningKey) {
         attestor_provider_id: id(1),
         state: initial_stream(),
         source_evidence_digest: id(31),
-        relation_proof_digest: id(32),
+        proof_digest: None,
         signature: Vec::new(),
     };
     sign_artifact(&mut request, attestor, 1);
     book.register_stream(request, 40).unwrap();
 }
 
-fn register_series(book: &mut AethelBook, policy: SeriesPolicy) {
-    book.register_series(
-        RegisterSeries {
-            operation_id: id(33),
-            series: ReceivableSeries {
-                series_id: id(34),
-                aethel_domain_id: id(39),
-                stream_id: id(20),
-                receivable_asset_id: id(35),
-                issuer_participant_id: id(36),
-                policy,
-                valid_from: 1,
-                maturity: 1_000,
-                sequence: 0,
-                status: ReceivableStatus::Active,
-            },
+fn series(policy: SeriesPolicy) -> RegisterSeries {
+    RegisterSeries {
+        operation_id: id(33),
+        series: ReceivableSeries {
+            series_id: id(34),
+            aethel_domain_id: id(39),
+            stream_id: id(20),
+            receivable_asset_id: id(35),
+            issuer_participant_id: id(36),
+            policy,
+            valid_from: 1,
+            maturity: 1_000,
+            sequence: 0,
+            status: ReceivableStatus::Active,
         },
-        40,
-    )
-    .unwrap();
+    }
+}
+
+fn register_series(book: &mut AethelBook, policy: SeriesPolicy) {
+    book.register_series(series(policy), 40).unwrap();
 }
 
 fn policy(credit: bool, guarantee: bool, funding: bool) -> SeriesPolicy {
@@ -129,6 +257,7 @@ fn policy(credit: bool, guarantee: bool, funding: bool) -> SeriesPolicy {
         subject_kind: SubjectKind::LegalEntity,
         required_qualifications: Vec::new(),
         accepted_issuer_namespace_digest: None,
+        accepted_stream_kind: None,
         allow_secondary_transfer: true,
         eligibility_policy_digest: id(37),
         claim_policy_digest: id(38),
@@ -147,7 +276,7 @@ fn issuance(
         issuance_id: id(91),
         request_id: id(50),
         series_id: id(34),
-        note_id: id(92),
+        receivable_reference: id(92),
         owner_commitment: id(93),
         face_value_commitment: id(94),
         before_stream_state_version: stream.version,
@@ -157,345 +286,9 @@ fn issuance(
         credit_decision_id,
         guarantee_id,
         funding_quote_id,
-        relation_proof_digest: id(97),
-        zkpi_digest: id(98),
+        evidence: evidence(98),
         issued_at: 50,
     }
-}
-
-#[test]
-fn unguaranteed_receivable_is_valid_when_series_policy_allows_it() {
-    let attestor = signer(101);
-    let mut book = AethelBook::default();
-    register_provider(
-        &mut book,
-        10,
-        provider(1, &attestor, &[ProviderCapability::StreamAttestor], None),
-    );
-    register_stream(&mut book, &attestor);
-    register_series(&mut book, policy(false, false, false));
-
-    let request = issuance(&book, None, None, None);
-    book.issue_receivable(request, 50).unwrap();
-
-    assert_eq!(book.stream(&id(20)).unwrap().state.version, 2);
-    assert!(book.validate().is_ok());
-}
-
-#[test]
-fn assessor_guarantor_and_liquidity_provider_are_independent_capabilities() {
-    let attestor = signer(101);
-    let assessor = signer(102);
-    let guarantor = signer(103);
-    let funder = signer(104);
-    let mut book = AethelBook::default();
-    register_provider(
-        &mut book,
-        10,
-        provider(1, &attestor, &[ProviderCapability::StreamAttestor], None),
-    );
-    register_provider(
-        &mut book,
-        11,
-        provider(2, &assessor, &[ProviderCapability::CreditAssessor], None),
-    );
-    register_provider(
-        &mut book,
-        12,
-        provider(3, &guarantor, &[ProviderCapability::Guarantor], Some(43)),
-    );
-    register_provider(
-        &mut book,
-        13,
-        provider(4, &funder, &[ProviderCapability::LiquidityProvider], None),
-    );
-    register_stream(&mut book, &attestor);
-    register_series(&mut book, policy(true, true, true));
-    let stream = &book.stream(&id(20)).unwrap().state;
-    let stream_root = stream.root().unwrap();
-
-    let mut decision = CreditDecision {
-        operation_id: id(51),
-        decision_id: id(52),
-        request_id: id(50),
-        provider_id: id(2),
-        series_id: id(34),
-        stream_state_version: 1,
-        stream_state_root: stream_root,
-        model_digest: id(53),
-        policy_digest: id(54),
-        decision_terms_commitment: id(55),
-        relation_proof_digest: id(56),
-        valid_until: 500,
-        nonce: id(57),
-        signature: Vec::new(),
-    };
-    sign_artifact(&mut decision, &assessor, 1);
-    book.record_credit_decision(decision, 45).unwrap();
-
-    let mut guarantee = GuaranteeCommitment {
-        operation_id: id(60),
-        guarantee_id: id(61),
-        request_id: id(50),
-        provider_id: id(3),
-        series_id: id(34),
-        stream_state_version: 1,
-        stream_state_root: stream_root,
-        credit_decision_id: Some(id(52)),
-        defmi_facility_id: id(62),
-        defmi_hold_id: id(63),
-        coverage_commitment: id(64),
-        loss_layer: LossLayer::FirstLoss,
-        guarantee_terms_digest: id(65),
-        claim_policy_digest: id(38),
-        relation_proof_digest: id(66),
-        valid_until: 500,
-        nonce: id(67),
-        signature: Vec::new(),
-        status: GuaranteeStatus::Available,
-        bound_issuance_id: None,
-    };
-    sign_artifact(&mut guarantee, &guarantor, 1);
-    book.record_guarantee(guarantee, 46).unwrap();
-
-    let mut quote = FundingQuote {
-        operation_id: id(70),
-        quote_id: id(71),
-        request_id: id(50),
-        provider_id: id(4),
-        series_id: id(34),
-        stream_state_version: 1,
-        stream_state_root: stream_root,
-        credit_decision_id: Some(id(52)),
-        guarantee_id: Some(id(61)),
-        cash_asset_id: id(23),
-        cash_reservation_id: id(72),
-        advance_commitment: id(73),
-        price_commitment: id(74),
-        quote_terms_digest: id(75),
-        policy_digest: id(76),
-        relation_proof_digest: id(77),
-        valid_until: 500,
-        nonce: id(78),
-        signature: Vec::new(),
-        bound_issuance_id: None,
-    };
-    sign_artifact(&mut quote, &funder, 1);
-    book.record_funding_quote(quote, 47).unwrap();
-
-    book.issue_receivable(
-        issuance(&book, Some(id(52)), Some(id(61)), Some(id(71))),
-        50,
-    )
-    .unwrap();
-
-    assert_eq!(
-        book.guarantees.get(&hex::encode(id(61))).unwrap().status,
-        GuaranteeStatus::Bound
-    );
-    assert_eq!(
-        book.funding_quotes
-            .get(&hex::encode(id(71)))
-            .unwrap()
-            .bound_issuance_id,
-        Some(id(91))
-    );
-    assert!(book.validate().is_ok());
-
-    let mut mismatched_snapshot = book.clone();
-    mismatched_snapshot
-        .issuances
-        .get_mut(&hex::encode(id(91)))
-        .unwrap()
-        .request_id = id(99);
-    assert_eq!(
-        mismatched_snapshot.validate(),
-        Err(AethelError::InvalidState)
-    );
-}
-
-#[test]
-fn credit_decision_cannot_substitute_for_required_guarantee() {
-    let attestor = signer(101);
-    let assessor = signer(102);
-    let mut book = AethelBook::default();
-    register_provider(
-        &mut book,
-        10,
-        provider(1, &attestor, &[ProviderCapability::StreamAttestor], None),
-    );
-    register_provider(
-        &mut book,
-        11,
-        provider(2, &assessor, &[ProviderCapability::CreditAssessor], None),
-    );
-    register_stream(&mut book, &attestor);
-    register_series(&mut book, policy(true, true, false));
-    let stream = &book.stream(&id(20)).unwrap().state;
-    let mut decision = CreditDecision {
-        operation_id: id(51),
-        decision_id: id(52),
-        request_id: id(50),
-        provider_id: id(2),
-        series_id: id(34),
-        stream_state_version: 1,
-        stream_state_root: stream.root().unwrap(),
-        model_digest: id(53),
-        policy_digest: id(54),
-        decision_terms_commitment: id(55),
-        relation_proof_digest: id(56),
-        valid_until: 500,
-        nonce: id(57),
-        signature: Vec::new(),
-    };
-    sign_artifact(&mut decision, &assessor, 1);
-    book.record_credit_decision(decision, 45).unwrap();
-
-    assert_eq!(
-        book.issue_receivable(issuance(&book, Some(id(52)), None, None), 50),
-        Err(AethelError::MissingRequiredArtifact)
-    );
-}
-
-#[test]
-fn guarantor_capability_requires_a_defmi_guarantor_identity() {
-    let key = signer(103);
-    assert_eq!(
-        provider(3, &key, &[ProviderCapability::Guarantor], None)
-            .validate_initial()
-            .map_err(AethelError::from),
-        Err(AethelError::MissingGuaranteeAuthority)
-    );
-}
-
-#[test]
-fn one_operator_can_bundle_credit_guarantee_and_liquidity_capabilities() {
-    let aethel_operator = signer(105);
-    let bundled = provider(
-        5,
-        &aethel_operator,
-        &[
-            ProviderCapability::CreditAssessor,
-            ProviderCapability::Guarantor,
-            ProviderCapability::LiquidityProvider,
-        ],
-        Some(45),
-    );
-    bundled.validate_initial().unwrap();
-
-    let mut book = AethelBook::default();
-    register_provider(&mut book, 15, bundled);
-    let registered = book.provider(&id(5)).unwrap();
-    assert!(registered.has(ProviderCapability::CreditAssessor, 50));
-    assert!(registered.has(ProviderCapability::Guarantor, 50));
-    assert!(registered.has(ProviderCapability::LiquidityProvider, 50));
-}
-
-fn kyb() -> Qualification {
-    Qualification {
-        namespace: "jp.kyb".into(),
-        predicate_digest: id(130),
-    }
-}
-
-fn confidential_policy() -> SeriesPolicy {
-    let mut policy = policy(true, true, false);
-    policy.requires_confidential_subject = true;
-    policy.required_qualifications = vec![kyb()];
-    policy
-}
-
-fn dekyx_definition(provider: u8, key: &SigningKey, epoch: u64) -> IssuerDefinition {
-    IssuerDefinition {
-        issuer_id: id(provider),
-        key_epoch: epoch,
-        public_key: key.verifying_key().to_bytes(),
-        pq_public_key: zkfmi_crypto::traits::Signer::public_key(
-            &zkfmi_crypto::test_support::public_fixture_pq_key(&(key.verifying_key().to_bytes())),
-        ),
-        signature_suite: zkfmi_crypto::suite::Suite::new(
-            zkfmi_crypto::suite::SuiteId::Ed25519MlDsa65,
-        ),
-        supported_subjects: BTreeSet::from([SubjectKind::LegalEntity]),
-        namespace_digest: id(131),
-        valid_from: 1,
-        valid_until: 2_000,
-        status: IssuerStatus::Active,
-    }
-}
-
-fn issuer_registration(
-    operation: u8,
-    provider: u8,
-    provider_key: &SigningKey,
-    definition: IssuerDefinition,
-    previous_epochs_valid_until: Option<u64>,
-) -> RegisterCredentialIssuer {
-    let mut request = RegisterCredentialIssuer {
-        operation_id: id(operation),
-        provider_id: id(provider),
-        issuer: definition,
-        previous_epochs_valid_until,
-        signature: Vec::new(),
-    };
-    sign_artifact(&mut request, provider_key, 1);
-    request
-}
-
-fn status_publication(
-    operation: u8,
-    issuer: &CredentialIssuer,
-    status_epoch: u64,
-    revoked: Vec<[u8; 32]>,
-) -> PublishCredentialStatus {
-    PublishCredentialStatus {
-        operation_id: id(operation),
-        status_list: issuer
-            .issue_status_list(status_epoch, 1, 1_900, revoked)
-            .unwrap(),
-    }
-}
-
-fn credential_for(
-    issuer: &CredentialIssuer,
-    definition: &IssuerDefinition,
-    witness: &CredentialWitness,
-    credential_id: u8,
-    scope: u8,
-) -> Credential {
-    let request = CredentialRequest {
-        credential_id: id(credential_id),
-        issuer_id: definition.issuer_id,
-        issuer_key_epoch: definition.key_epoch,
-        subject_kind: SubjectKind::LegalEntity,
-        subject_commitment: witness.subject_commitment(),
-        holder_public_key: witness.holder_public_key(),
-        holder_suite: witness.holder_suite(),
-        scope_digest: id(scope),
-        policy_digest: id(37),
-        qualifications: vec![kyb()],
-        status_epoch: 1,
-        valid_from: 1,
-        valid_until: 900,
-    };
-    let proof = witness.prove_issuance(&request, &mut OsRng).unwrap();
-    issuer.issue(request, proof).unwrap()
-}
-
-fn present(
-    book: &AethelBook,
-    credential: &Credential,
-    witness: &CredentialWitness,
-    artifact: ConfidentialArtifact<'_>,
-) -> AnonymousPresentation {
-    AnonymousPresentation::create(
-        credential.clone(),
-        witness,
-        book.presentation_context(artifact).unwrap(),
-        &[kyb()],
-        &mut OsRng,
-    )
-    .unwrap()
 }
 
 fn signed_decision(
@@ -518,7 +311,7 @@ fn signed_decision(
         model_digest: id(53),
         policy_digest: id(54),
         decision_terms_commitment: id(28),
-        relation_proof_digest: id(56),
+        proof_digest: Some(id(56)),
         valid_until: 500,
         nonce: id(nonce),
         signature: Vec::new(),
@@ -533,6 +326,14 @@ fn signed_decision(
         .map_or(1, |key| key.key_version);
     sign_artifact(&mut decision, assessor, generation);
     decision
+}
+
+fn backing(hold: u8) -> GuaranteeBacking {
+    GuaranteeBacking {
+        rail_id: RAIL,
+        facility_id: id(62),
+        hold_id: id(hold),
+    }
 }
 
 // Six small identifiers name one guarantee fixture; a struct would only
@@ -558,13 +359,12 @@ fn signed_guarantee(
         stream_state_version: stream.version,
         stream_state_root: stream.root().unwrap(),
         credit_decision_id: Some(id(decision_id)),
-        defmi_facility_id: id(62),
-        defmi_hold_id: id(hold),
+        backing: backing(hold),
         coverage_commitment: id(64),
         loss_layer: LossLayer::FirstLoss,
         guarantee_terms_digest: id(65),
         claim_policy_digest: id(38),
-        relation_proof_digest: id(66),
+        proof_digest: None,
         valid_until: 500,
         nonce: id(nonce),
         signature: Vec::new(),
@@ -575,14 +375,135 @@ fn signed_guarantee(
     guarantee
 }
 
-/// Attestor 1, assessor 2, guarantor 3, credential-issuer provider 4 (key
-/// `signer(104)`), one stream, one confidential series, and a registered
-/// DeKYX issuer key `signer(140)` at epoch 1 with an empty status list.
-fn confidential_fixture() -> (AethelBook, IssuerDefinition, CredentialIssuer) {
+fn funding_backing(reservation: u8) -> FundingBacking {
+    FundingBacking {
+        rail_id: RAIL,
+        asset_id: id(23),
+        reservation_id: id(reservation),
+    }
+}
+
+fn signed_quote(book: &AethelBook, funder: &SigningKey, reservation: u8) -> FundingQuote {
+    let stream = &book.stream(&id(20)).unwrap().state;
+    let mut quote = FundingQuote {
+        operation_id: id(70),
+        quote_id: id(71),
+        request_id: id(50),
+        provider_id: id(4),
+        series_id: id(34),
+        stream_state_version: stream.version,
+        stream_state_root: stream.root().unwrap(),
+        credit_decision_id: Some(id(52)),
+        guarantee_id: Some(id(61)),
+        backing: funding_backing(reservation),
+        advance_commitment: id(73),
+        price_commitment: id(74),
+        quote_terms_digest: id(75),
+        policy_digest: id(76),
+        proof_digest: None,
+        valid_until: 500,
+        nonce: id(78),
+        signature: Vec::new(),
+        bound_issuance_id: None,
+    };
+    sign_artifact(&mut quote, funder, 1);
+    quote
+}
+
+#[test]
+fn unguaranteed_receivable_is_valid_when_series_policy_allows_it() {
+    let attestor = signer(101);
+    let rail = TestRail::default();
+    let mut book = AethelBook::default();
+    register_provider(
+        &mut book,
+        10,
+        provider(1, &attestor, &[ProviderCapability::StreamAttestor], None),
+    );
+    register_stream(&mut book, &attestor);
+    register_series(&mut book, policy(false, false, false));
+
+    let request = issuance(&book, None, None, None);
+    let witness = rail.settle(id(98));
+    book.issue_receivable(&rail, request, &witness, 50).unwrap();
+
+    assert_eq!(book.stream(&id(20)).unwrap().state.version, 2);
+    assert_eq!(*rail.verified.borrow(), vec!["issuance"]);
+    assert!(book.validate().is_ok());
+}
+
+#[test]
+fn the_book_does_not_move_when_the_rail_refuses() {
+    let attestor = signer(101);
+    let rail = TestRail::default();
+    let mut book = AethelBook::default();
+    register_provider(
+        &mut book,
+        10,
+        provider(1, &attestor, &[ProviderCapability::StreamAttestor], None),
+    );
+    register_stream(&mut book, &attestor);
+    register_series(&mut book, policy(false, false, false));
+    let before = book.clone();
+
+    // A witness the rail never finalized.
+    assert!(matches!(
+        book.issue_receivable(&rail, issuance(&book, None, None, None), &Witness(id(98)), 50),
+        Err(AethelError::Rail(_))
+    ));
+    assert_eq!(book, before);
+
+    // Evidence naming another rail never reaches the port.
+    let mut foreign = issuance(&book, None, None, None);
+    foreign.evidence.rail_id = OTHER_RAIL;
+    let witness = rail.settle(id(98));
+    assert_eq!(
+        book.issue_receivable(&rail, foreign, &witness, 50),
+        Err(AethelError::InvalidIssuance)
+    );
+    assert_eq!(book, before);
+    assert_eq!(*rail.verified.borrow(), vec!["issuance"]);
+
+    // A rail that refuses outright leaves the book untouched too.
+    rail.refuse.set(true);
+    assert!(matches!(
+        book.issue_receivable(&rail, issuance(&book, None, None, None), &witness, 50),
+        Err(AethelError::Rail(_))
+    ));
+    assert_eq!(book, before);
+}
+
+#[test]
+fn a_series_may_restrict_the_stream_kinds_it_finances() {
+    let attestor = signer(101);
+    let mut book = AethelBook::default();
+    register_provider(
+        &mut book,
+        10,
+        provider(1, &attestor, &[ProviderCapability::StreamAttestor], None),
+    );
+    register_stream(&mut book, &attestor);
+    let mut lease_only = policy(false, false, false);
+    lease_only.accepted_stream_kind = Some([0x2e; 32]);
+    assert_eq!(
+        book.register_series(series(lease_only), 40),
+        Err(AethelError::InvalidSeries)
+    );
+    let mut this_kind = policy(false, false, false);
+    this_kind.accepted_stream_kind = Some(STREAM_KIND);
+    book.register_series(series(this_kind), 40).unwrap();
+    book.validate().unwrap();
+}
+
+#[test]
+fn assessor_guarantor_and_liquidity_provider_are_independent_capabilities() {
     let attestor = signer(101);
     let assessor = signer(102);
     let guarantor = signer(103);
-    let issuer_provider = signer(104);
+    let funder = signer(104);
+    let rail = TestRail::default();
+    rail.with_hold(backing(63))
+        .with_reservation(funding_backing(72));
     let mut book = AethelBook::default();
     register_provider(
         &mut book,
@@ -602,314 +523,179 @@ fn confidential_fixture() -> (AethelBook, IssuerDefinition, CredentialIssuer) {
     register_provider(
         &mut book,
         13,
-        provider(
-            4,
-            &issuer_provider,
-            &[ProviderCapability::CredentialIssuer],
-            None,
-        ),
+        provider(4, &funder, &[ProviderCapability::LiquidityProvider], None),
     );
     register_stream(&mut book, &attestor);
-    register_series(&mut book, confidential_policy());
-    let dekyx_key = signer(140);
-    let definition = dekyx_definition(4, &dekyx_key, 1);
-    let issuer = CredentialIssuer::new(
-        definition.clone(),
-        (dekyx_key).clone(),
-        zkfmi_crypto::test_support::public_fixture_pq_key(&(dekyx_key).verifying_key().to_bytes()),
-    )
-    .unwrap();
-    book.register_credential_issuer(
-        issuer_registration(140, 4, &issuer_provider, definition.clone(), None),
-        41,
-    )
-    .unwrap();
-    (book, definition, issuer)
-}
+    register_series(&mut book, policy(true, true, true));
 
-#[test]
-fn confidential_series_links_credit_and_guarantee_to_one_dekyx_line() {
-    let (mut book, definition, issuer) = confidential_fixture();
-    let assessor = signer(102);
-    let guarantor = signer(103);
-    let witness = CredentialWitness::random(vec![kyb()], &mut OsRng).unwrap();
-    let credential = credential_for(&issuer, &definition, &witness, 150, 50);
-    let decision = signed_decision(&book, &assessor, 51, 52, 50, 57);
-
-    // A confidential series does not accept a bare provider artifact.
-    assert_eq!(
-        book.record_credit_decision(decision.clone(), 45),
-        Err(AethelError::MissingConfidentialSubject)
-    );
-    // Until the issuer publishes a status list, DeKYX fails closed.
-    let presentation = present(
-        &book,
-        &credential,
-        &witness,
-        ConfidentialArtifact::CreditDecision(&decision),
-    );
-    assert_eq!(
-        book.record_confidential_credit_decision(&presentation, decision.clone(), 45),
-        Err(AethelError::Credential(DeKyxError::MissingStatusList))
-    );
-    book.publish_credential_status(status_publication(141, &issuer, 1, vec![]), 42)
+    book.record_credit_decision(signed_decision(&book, &assessor, 51, 52, 50, 57), 45)
         .unwrap();
 
-    // A credential issued by the assessor itself names a provider without the
-    // credential-issuer capability and is refused before any DeKYX check.
-    let assessor_dekyx = signer(141);
-    let assessor_definition = dekyx_definition(2, &assessor_dekyx, 1);
-    let assessor_issuer = CredentialIssuer::new(
-        assessor_definition.clone(),
-        (assessor_dekyx).clone(),
-        zkfmi_crypto::test_support::public_fixture_pq_key(
-            &(assessor_dekyx).verifying_key().to_bytes(),
-        ),
-    )
-    .unwrap();
-    let self_issued = credential_for(&assessor_issuer, &assessor_definition, &witness, 151, 50);
-    let self_presentation = present(
-        &book,
-        &self_issued,
-        &witness,
-        ConfidentialArtifact::CreditDecision(&decision),
-    );
-    assert_eq!(
-        book.record_confidential_credit_decision(&self_presentation, decision.clone(), 45),
-        Err(AethelError::MissingProviderCapability)
-    );
-
-    let before = book.clone();
-    book.record_confidential_credit_decision(&presentation, decision.clone(), 45)
-        .unwrap();
-    let binding = book.confidential_subject(&id(50)).unwrap().clone();
-    assert_eq!(binding.issuer_provider_id, id(4));
-    assert_eq!(binding.issuer_key_epoch, 1);
-    assert_eq!(binding.subject_commitment, witness.subject_commitment());
-    assert_eq!(binding.subject_nullifier, presentation.nullifier);
-    assert_eq!(binding.policy_digest, id(37));
-    assert_eq!(binding.proof_digest, presentation.digest().unwrap());
-
-    // The guarantee needs its own presentation: the decision's transcript is
-    // bound to the decision and a tampered transcript fails the proof.
-    let guarantee = signed_guarantee(&book, &guarantor, 60, 61, 50, 52, 63, 67);
-    assert_eq!(
-        book.record_confidential_guarantee(&presentation, guarantee.clone(), 46),
-        Err(AethelError::Credential(DeKyxError::RequirementMismatch))
-    );
-    let guarantee_presentation = present(
-        &book,
-        &credential,
-        &witness,
-        ConfidentialArtifact::Guarantee(&guarantee),
-    );
-    let mut tampered = guarantee_presentation.clone();
-    tampered.response_subject[0] ^= 1;
+    // A guarantee whose hold the rail does not know is refused before it is
+    // recorded; the one the rail holds is accepted.
+    let unknown_hold = signed_guarantee(&book, &guarantor, 60, 61, 50, 52, 99, 67);
     assert!(matches!(
-        book.record_confidential_guarantee(&tampered, guarantee.clone(), 46),
-        Err(AethelError::Credential(_))
+        book.record_guarantee(&rail, unknown_hold, 46),
+        Err(AethelError::Rail(_))
     ));
-    book.record_confidential_guarantee(&guarantee_presentation, guarantee, 46)
-        .unwrap();
-    assert_eq!(guarantee_presentation.nullifier, presentation.nullifier);
-    assert_ne!(
-        guarantee_presentation.digest().unwrap(),
-        presentation.digest().unwrap()
-    );
-    // The line keeps the first binding; both transcripts are consumed.
-    assert_eq!(
-        book.confidential_subject(&id(50)).unwrap().proof_digest,
-        presentation.digest().unwrap()
-    );
-    assert_eq!(book.consumed_presentations.len(), 2);
-    assert_eq!(book.used_subject_nullifiers.len(), 1);
-    book.validate().unwrap();
-    assert_ne!(before.root().unwrap(), book.root().unwrap());
-
-    // Persisted state round-trips through the validated DeKYX directory.
-    let encoded = serde_json::to_string(&book).unwrap();
-    let reloaded: AethelBook = serde_json::from_str(&encoded).unwrap();
-    assert_eq!(reloaded, book);
-    reloaded.validate().unwrap();
-}
-
-#[test]
-fn revocation_and_key_rotation_govern_new_artifacts_on_a_line() {
-    let (mut book, definition, issuer) = confidential_fixture();
-    let assessor = signer(102);
-    let guarantor = signer(103);
-    let issuer_provider = signer(104);
-    book.publish_credential_status(status_publication(141, &issuer, 1, vec![]), 42)
-        .unwrap();
-    let witness = CredentialWitness::random(vec![kyb()], &mut OsRng).unwrap();
-    let credential = credential_for(&issuer, &definition, &witness, 150, 50);
-    let decision = signed_decision(&book, &assessor, 51, 52, 50, 57);
-    let presentation = present(
-        &book,
-        &credential,
-        &witness,
-        ConfidentialArtifact::CreditDecision(&decision),
-    );
-    book.record_confidential_credit_decision(&presentation, decision, 45)
-        .unwrap();
-    let line = book.confidential_subject(&id(50)).unwrap().clone();
-
-    // Revocation: a newer status list naming the credential stops new artifacts.
-    book.publish_credential_status(
-        status_publication(142, &issuer, 2, vec![credential.digest().unwrap()]),
+    assert!(book.guarantees.is_empty());
+    book.record_guarantee(
+        &rail,
+        signed_guarantee(&book, &guarantor, 60, 61, 50, 52, 63, 67),
         46,
     )
     .unwrap();
-    let guarantee = signed_guarantee(&book, &guarantor, 60, 61, 50, 52, 63, 67);
-    let revoked_presentation = present(
-        &book,
-        &credential,
-        &witness,
-        ConfidentialArtifact::Guarantee(&guarantee),
-    );
+    // The same backing cannot back two guarantees.
     assert_eq!(
-        book.record_confidential_guarantee(&revoked_presentation, guarantee.clone(), 46),
-        Err(AethelError::Credential(DeKyxError::RevokedCredential))
-    );
-    // An older or equal status epoch cannot lift the revocation, and a list
-    // signed by a key that is not the registered issuer key is refused.
-    assert_eq!(
-        book.publish_credential_status(status_publication(143, &issuer, 2, vec![]), 46),
-        Err(AethelError::Credential(DeKyxError::StaleStatusList))
-    );
-    let impostor = CredentialIssuer::new(
-        dekyx_definition(4, &signer(143), 1),
-        (signer(143)).clone(),
-        zkfmi_crypto::test_support::public_fixture_pq_key(
-            &(signer(143)).verifying_key().to_bytes(),
+        book.record_guarantee(
+            &rail,
+            signed_guarantee(&book, &guarantor, 68, 69, 50, 52, 63, 66),
+            46
         ),
-    )
-    .unwrap();
-    assert_eq!(
-        book.publish_credential_status(status_publication(144, &impostor, 3, vec![]), 46),
-        Err(AethelError::Credential(
-            DeKyxError::InvalidStatusListSignature
-        ))
+        Err(AethelError::InvalidGuarantee)
     );
 
-    // Key rotation must come from the vouching provider and must say what
-    // happens to the earlier epoch.
-    let rotated_key = signer(145);
-    let rotated = dekyx_definition(4, &rotated_key, 2);
-    assert_eq!(
-        book.register_credential_issuer(
-            issuer_registration(146, 4, &signer(102), rotated.clone(), Some(0)),
-            47,
-        ),
-        Err(AethelError::InvalidSignature)
-    );
-    assert_eq!(
-        book.register_credential_issuer(
-            issuer_registration(146, 4, &issuer_provider, rotated.clone(), None),
-            47,
-        ),
-        Err(AethelError::InvalidCredentialIssuer)
-    );
-    book.register_credential_issuer(
-        issuer_registration(146, 4, &issuer_provider, rotated.clone(), Some(0)),
-        47,
-    )
-    .unwrap();
-    assert_eq!(
-        book.credential_issuers.issuer(&id(4), 1).unwrap().status,
-        IssuerStatus::Revoked
-    );
-    let rotated_issuer = CredentialIssuer::new(
-        rotated.clone(),
-        (rotated_key).clone(),
-        zkfmi_crypto::test_support::public_fixture_pq_key(
-            &(rotated_key).verifying_key().to_bytes(),
-        ),
-    )
-    .unwrap();
-    book.publish_credential_status(status_publication(147, &rotated_issuer, 1, vec![]), 47)
+    book.record_funding_quote(&rail, signed_quote(&book, &funder, 72), 47)
         .unwrap();
 
-    // The re-issued credential under the new key continues the same line.
-    let reissued = credential_for(&rotated_issuer, &rotated, &witness, 152, 50);
-    let reissued_presentation = present(
-        &book,
-        &reissued,
+    let witness = rail.settle(id(98));
+    book.issue_receivable(
+        &rail,
+        issuance(&book, Some(id(52)), Some(id(61)), Some(id(71))),
         &witness,
-        ConfidentialArtifact::Guarantee(&guarantee),
-    );
-    book.record_confidential_guarantee(&reissued_presentation, guarantee, 48)
-        .unwrap();
-    let stored = book.confidential_subject(&id(50)).unwrap();
-    assert!(stored.same_subject_line(&line));
-    assert_eq!(stored.issuer_key_epoch, 1);
-    assert_eq!(reissued_presentation.nullifier, line.subject_nullifier);
-    // A presentation under the retired epoch is no longer accepted at all.
-    let second_decision = signed_decision(&book, &assessor, 70, 71, 50, 72);
-    let retired_presentation = present(
-        &book,
-        &credential,
-        &witness,
-        ConfidentialArtifact::CreditDecision(&second_decision),
+        50,
+    )
+    .unwrap();
+
+    assert_eq!(
+        book.guarantees.get(&hex::encode(id(61))).unwrap().status,
+        GuaranteeStatus::Bound
     );
     assert_eq!(
-        book.record_confidential_credit_decision(&retired_presentation, second_decision, 48),
-        Err(AethelError::Credential(DeKyxError::IssuerNotAuthorized))
+        book.funding_quotes
+            .get(&hex::encode(id(71)))
+            .unwrap()
+            .bound_issuance_id,
+        Some(id(91))
     );
-    book.validate().unwrap();
+    assert_eq!(
+        *rail.verified.borrow(),
+        vec![
+            "guarantee backing",
+            "guarantee backing",
+            "funding backing",
+            "issuance"
+        ]
+    );
+    assert!(book.validate().is_ok());
+
+    let mut mismatched_snapshot = book.clone();
+    mismatched_snapshot
+        .issuances
+        .get_mut(&hex::encode(id(91)))
+        .unwrap()
+        .request_id = id(99);
+    assert_eq!(
+        mismatched_snapshot.validate(),
+        Err(AethelError::InvalidState)
+    );
 }
 
 #[test]
-fn one_subject_in_two_request_scopes_yields_unlinked_lines() {
-    let (mut book, definition, issuer) = confidential_fixture();
+fn credit_decision_cannot_substitute_for_required_guarantee() {
+    let attestor = signer(101);
     let assessor = signer(102);
-    book.publish_credential_status(status_publication(141, &issuer, 1, vec![]), 42)
-        .unwrap();
-    let witness = CredentialWitness::random(vec![kyb()], &mut OsRng).unwrap();
-    let other_scope_witness = witness.rerandomize(&mut OsRng);
-    let first = credential_for(&issuer, &definition, &witness, 150, 50);
-    let second = credential_for(&issuer, &definition, &other_scope_witness, 151, 122);
-
-    let first_decision = signed_decision(&book, &assessor, 51, 52, 50, 57);
-    let first_presentation = present(
-        &book,
-        &first,
-        &witness,
-        ConfidentialArtifact::CreditDecision(&first_decision),
+    let rail = TestRail::default();
+    let mut book = AethelBook::default();
+    register_provider(
+        &mut book,
+        10,
+        provider(1, &attestor, &[ProviderCapability::StreamAttestor], None),
     );
-    book.record_confidential_credit_decision(&first_presentation, first_decision, 45)
+    register_provider(
+        &mut book,
+        11,
+        provider(2, &assessor, &[ProviderCapability::CreditAssessor], None),
+    );
+    register_stream(&mut book, &attestor);
+    register_series(&mut book, policy(true, true, false));
+    book.record_credit_decision(signed_decision(&book, &assessor, 51, 52, 50, 57), 45)
         .unwrap();
-    let second_decision = signed_decision(&book, &assessor, 120, 121, 122, 123);
-    // The first credential cannot be presented for the second line at all.
+
+    let witness = rail.settle(id(98));
     assert_eq!(
-        AnonymousPresentation::create(
-            first.clone(),
-            &witness,
-            book.presentation_context(ConfidentialArtifact::CreditDecision(&second_decision))
-                .unwrap(),
-            &[kyb()],
-            &mut OsRng,
-        )
-        .map(|_| ()),
-        Err(DeKyxError::MismatchedWitnessOrContext)
+        book.issue_receivable(&rail, issuance(&book, Some(id(52)), None, None), &witness, 50),
+        Err(AethelError::MissingRequiredArtifact)
     );
-    let second_presentation = present(
-        &book,
-        &second,
-        &other_scope_witness,
-        ConfidentialArtifact::CreditDecision(&second_decision),
-    );
-    book.record_confidential_credit_decision(&second_presentation, second_decision, 46)
-        .unwrap();
+    assert!(rail.verified.borrow().is_empty());
+}
 
-    let line_a = book.confidential_subject(&id(50)).unwrap();
-    let line_b = book.confidential_subject(&id(122)).unwrap();
-    assert_ne!(line_a.subject_commitment, line_b.subject_commitment);
-    assert_ne!(line_a.subject_nullifier, line_b.subject_nullifier);
-    assert_ne!(line_a.subject_line_id, line_b.subject_line_id);
-    assert!(!line_a.same_subject_line(line_b));
-    assert_eq!(book.used_subject_nullifiers.len(), 2);
-    book.validate().unwrap();
+#[test]
+fn guarantor_capability_requires_a_guarantee_authority_at_a_rail() {
+    let key = signer(103);
+    assert_eq!(
+        provider(3, &key, &[ProviderCapability::Guarantor], None)
+            .validate_initial()
+            .map_err(AethelError::from),
+        Err(AethelError::MissingGuaranteeAuthority)
+    );
+    // An authority at another rail cannot back a guarantee on this one.
+    let attestor = signer(101);
+    let assessor = signer(102);
+    let rail = TestRail::default();
+    rail.with_hold(backing(63));
+    let mut book = AethelBook::default();
+    register_provider(
+        &mut book,
+        10,
+        provider(1, &attestor, &[ProviderCapability::StreamAttestor], None),
+    );
+    register_provider(
+        &mut book,
+        11,
+        provider(2, &assessor, &[ProviderCapability::CreditAssessor], None),
+    );
+    let mut elsewhere = provider(3, &key, &[ProviderCapability::Guarantor], Some(43));
+    elsewhere.guarantee_authority = Some(GuaranteeAuthority {
+        rail_id: OTHER_RAIL,
+        authority_id: id(43),
+    });
+    register_provider(&mut book, 12, elsewhere);
+    register_stream(&mut book, &attestor);
+    register_series(&mut book, policy(true, true, false));
+    book.record_credit_decision(signed_decision(&book, &assessor, 51, 52, 50, 57), 45)
+        .unwrap();
+    assert_eq!(
+        book.record_guarantee(
+            &rail,
+            signed_guarantee(&book, &key, 60, 61, 50, 52, 63, 67),
+            46
+        ),
+        Err(AethelError::InvalidGuarantee)
+    );
+}
+
+#[test]
+fn one_operator_can_bundle_credit_guarantee_and_liquidity_capabilities() {
+    let aethel_operator = signer(105);
+    let bundled = provider(
+        5,
+        &aethel_operator,
+        &[
+            ProviderCapability::CreditAssessor,
+            ProviderCapability::Guarantor,
+            ProviderCapability::LiquidityProvider,
+        ],
+        Some(45),
+    );
+    bundled.validate_initial().unwrap();
+
+    let mut book = AethelBook::default();
+    register_provider(&mut book, 15, bundled);
+    let registered = book.provider(&id(5)).unwrap();
+    assert!(registered.has(ProviderCapability::CreditAssessor, 50));
+    assert!(registered.has(ProviderCapability::Guarantor, 50));
+    assert!(registered.has(ProviderCapability::LiquidityProvider, 50));
 }
 
 fn provider_rotation(
@@ -1071,6 +857,8 @@ fn guarantor_can_release_only_its_own_unbound_guarantee() {
     let attestor = signer(101);
     let assessor = signer(102);
     let guarantor = signer(103);
+    let rail = TestRail::default();
+    rail.with_hold(backing(63)).with_hold(backing(89));
     let mut book = AethelBook::default();
     register_provider(
         &mut book,
@@ -1092,6 +880,7 @@ fn guarantor_can_release_only_its_own_unbound_guarantee() {
     book.record_credit_decision(signed_decision(&book, &assessor, 51, 52, 50, 57), 45)
         .unwrap();
     book.record_guarantee(
+        &rail,
         signed_guarantee(&book, &guarantor, 60, 61, 50, 52, 63, 67),
         46,
     )
@@ -1102,49 +891,194 @@ fn guarantor_can_release_only_its_own_unbound_guarantee() {
             operation_id: id(operation),
             guarantee_id: id(guarantee),
             provider_id: id(provider),
-            defmi_settlement_digest: id(83),
-            relation_proof_digest: id(84),
+            evidence: evidence(83),
             released_at: at,
             signature: Vec::new(),
         };
         sign_artifact(&mut release, signer, 1);
         release
     };
+    let released = rail.settle(id(83));
     // Only a guarantor provider may release, and only its own guarantee.
     assert_eq!(
-        book.release_guarantee(release_by(&assessor, 2, 61, 85, 47), 47),
+        book.release_guarantee(&rail, release_by(&assessor, 2, 61, 85, 47), &released, 47),
         Err(AethelError::MissingProviderCapability)
     );
-    book.release_guarantee(release_by(&guarantor, 3, 61, 85, 47), 47)
+    // A release the rail has not settled is refused with the book untouched.
+    let before = book.clone();
+    assert!(matches!(
+        book.release_guarantee(
+            &rail,
+            release_by(&guarantor, 3, 61, 85, 47),
+            &Witness(id(84)),
+            47
+        ),
+        Err(AethelError::Rail(_))
+    ));
+    assert_eq!(book, before);
+    book.release_guarantee(&rail, release_by(&guarantor, 3, 61, 85, 47), &released, 47)
         .unwrap();
     assert_eq!(
         book.guarantees.get(&hex::encode(id(61))).unwrap().status,
         GuaranteeStatus::Released
     );
     // A released guarantee backs nothing and cannot be released twice.
+    let witness = rail.settle(id(98));
     assert_eq!(
-        book.issue_receivable(issuance(&book, Some(id(52)), Some(id(61)), None), 50),
+        book.issue_receivable(
+            &rail,
+            issuance(&book, Some(id(52)), Some(id(61)), None),
+            &witness,
+            50
+        ),
         Err(AethelError::MismatchedArtifact)
     );
     assert_eq!(
-        book.release_guarantee(release_by(&guarantor, 3, 61, 86, 51), 51),
+        book.release_guarantee(&rail, release_by(&guarantor, 3, 61, 86, 51), &released, 51),
         Err(AethelError::GuaranteeUnavailable)
     );
     book.validate().unwrap();
 
-    // A bound guarantee is not releasable: it covers a live note.
+    // A bound guarantee is not releasable: it covers a live receivable.
     book.record_guarantee(
+        &rail,
         signed_guarantee(&book, &guarantor, 87, 88, 50, 52, 89, 90),
         52,
     )
     .unwrap();
-    book.issue_receivable(issuance(&book, Some(id(52)), Some(id(88)), None), 50)
-        .unwrap();
+    book.issue_receivable(
+        &rail,
+        issuance(&book, Some(id(52)), Some(id(88)), None),
+        &witness,
+        50,
+    )
+    .unwrap();
     assert_eq!(
-        book.release_guarantee(release_by(&guarantor, 3, 88, 91, 53), 53),
+        book.release_guarantee(&rail, release_by(&guarantor, 3, 88, 91, 53), &released, 53),
         Err(AethelError::GuaranteeUnavailable)
     );
     book.validate().unwrap();
+}
+
+#[test]
+fn a_claim_consumes_a_bound_guarantee_only_against_an_attested_default() {
+    let attestor = signer(101);
+    let assessor = signer(102);
+    let guarantor = signer(103);
+    let servicer = signer(106);
+    let rail = TestRail::default();
+    rail.with_hold(backing(63));
+    let mut book = AethelBook::default();
+    register_provider(
+        &mut book,
+        10,
+        provider(1, &attestor, &[ProviderCapability::StreamAttestor], None),
+    );
+    register_provider(
+        &mut book,
+        11,
+        provider(2, &assessor, &[ProviderCapability::CreditAssessor], None),
+    );
+    register_provider(
+        &mut book,
+        12,
+        provider(3, &guarantor, &[ProviderCapability::Guarantor], Some(43)),
+    );
+    register_provider(
+        &mut book,
+        16,
+        provider(6, &servicer, &[ProviderCapability::Servicer], None),
+    );
+    register_stream(&mut book, &attestor);
+    register_series(&mut book, policy(true, true, false));
+    book.record_credit_decision(signed_decision(&book, &assessor, 51, 52, 50, 57), 45)
+        .unwrap();
+    book.record_guarantee(
+        &rail,
+        signed_guarantee(&book, &guarantor, 60, 61, 50, 52, 63, 67),
+        46,
+    )
+    .unwrap();
+    let witness = rail.settle(id(98));
+    book.issue_receivable(
+        &rail,
+        issuance(&book, Some(id(52)), Some(id(61)), None),
+        &witness,
+        50,
+    )
+    .unwrap();
+
+    let claim = |default_attestation_id: u8, at: u64| GuaranteeClaim {
+        operation_id: id(110),
+        claim_id: id(111),
+        guarantee_id: id(61),
+        issuance_id: id(91),
+        default_attestation_id: id(default_attestation_id),
+        claim_amount_commitment: id(64),
+        recovery_recipient_commitment: id(112),
+        evidence: evidence(113),
+        claimed_at: at,
+    };
+    let consumed = rail.settle(id(113));
+    // No default has been attested: nothing to claim against.
+    assert_eq!(
+        book.claim_guarantee(&rail, claim(120, 55), &consumed, 55),
+        Err(AethelError::UnknownDefaultAttestation)
+    );
+
+    // The attestor moves the stream to default, the servicer attests it.
+    let current = book.stream(&id(20)).unwrap().state.clone();
+    let mut defaulted = current.clone();
+    defaulted.version += 1;
+    defaulted.as_of = 52;
+    defaulted.status = StreamStatus::Defaulted;
+    let mut transition = aethel_core::StreamTransition {
+        operation_id: id(114),
+        attestor_provider_id: id(1),
+        before_state_root: current.root().unwrap(),
+        after_state: defaulted.clone(),
+        source_evidence_digest: id(115),
+        proof_digest: None,
+        signature: Vec::new(),
+    };
+    sign_artifact(&mut transition, &attestor, 1);
+    book.transition_stream(transition, 52).unwrap();
+    let mut attestation = aethel_core::DefaultAttestation {
+        operation_id: id(116),
+        attestation_id: id(120),
+        provider_id: id(6),
+        stream_id: id(20),
+        stream_state_version: defaulted.version,
+        stream_state_root: defaulted.root().unwrap(),
+        event_digest: id(117),
+        reason_digest: id(118),
+        observed_at: 53,
+        signature: Vec::new(),
+    };
+    sign_artifact(&mut attestation, &servicer, 1);
+    book.record_default(attestation, 53).unwrap();
+
+    // The rail must have consumed the hold; then the guarantee is claimed once.
+    let before = book.clone();
+    assert!(matches!(
+        book.claim_guarantee(&rail, claim(120, 55), &Witness(id(119)), 55),
+        Err(AethelError::Rail(_))
+    ));
+    assert_eq!(book, before);
+    book.claim_guarantee(&rail, claim(120, 55), &consumed, 55)
+        .unwrap();
+    assert_eq!(
+        book.guarantees.get(&hex::encode(id(61))).unwrap().status,
+        GuaranteeStatus::Claimed
+    );
+    assert_eq!(
+        book.claim_guarantee(&rail, claim(120, 56), &consumed, 56),
+        Err(AethelError::InvalidGuaranteeClaim)
+    );
+    book.validate().unwrap();
+    let reloaded: AethelBook =
+        serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+    assert_eq!(reloaded, book);
 }
 
 #[test]

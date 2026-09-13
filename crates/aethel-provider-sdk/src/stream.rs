@@ -21,14 +21,19 @@ pub enum StreamStatus {
 /// Canonical, lazy-accrual state of a payment stream.
 ///
 /// Amounts are commitments. The attestor signature authenticates their data
-/// source and the named relation-proof digest binds optional source-specific
-/// arithmetic or covenant evidence. This generic state machine does not infer
-/// that evidence from the digest; an adapter must invoke its registered
-/// verifier when a deployment requires it.
+/// source; an optional proof digest on the registration or transition binds
+/// source-specific arithmetic or covenant evidence when a deployment has any.
+/// This generic state machine does not infer that evidence from the digest; an
+/// adapter must invoke its registered verifier when a deployment requires it.
+///
+/// `kind_digest` names what kind of obligation the stream is (an invoice run,
+/// a lease, a subscription, rent). It never changes across versions, and a
+/// series policy may restrict which kinds it finances.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StreamState {
     pub stream_id: Identifier,
+    pub kind_digest: Commitment,
     pub payer_commitment: Commitment,
     pub payee_commitment: Commitment,
     pub settlement_asset_id: Identifier,
@@ -48,6 +53,7 @@ impl StreamState {
     pub fn validate(&self) -> Result<(), ProviderError> {
         if [
             self.stream_id,
+            self.kind_digest,
             self.payer_commitment,
             self.payee_commitment,
             self.settlement_asset_id,
@@ -76,6 +82,7 @@ impl StreamState {
     /// advanced by one, time advanced, and an allowed status transition.
     pub fn valid_source_successor(&self, next: &Self) -> bool {
         next.stream_id == self.stream_id
+            && next.kind_digest == self.kind_digest
             && next.payer_commitment == self.payer_commitment
             && next.payee_commitment == self.payee_commitment
             && next.settlement_asset_id == self.settlement_asset_id
@@ -126,7 +133,8 @@ pub struct RegisterStream {
     pub attestor_provider_id: Identifier,
     pub state: StreamState,
     pub source_evidence_digest: Commitment,
-    pub relation_proof_digest: Commitment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_digest: Option<Commitment>,
     pub signature: Vec<u8>,
 }
 
@@ -136,9 +144,9 @@ impl RegisterStream {
             self.operation_id,
             self.attestor_provider_id,
             self.source_evidence_digest,
-            self.relation_proof_digest,
         ]
         .contains(&ZERO)
+            || self.proof_digest == Some(ZERO)
             || self.state.version != 1
             || self.state.status != StreamStatus::Active
         {
@@ -159,7 +167,8 @@ pub struct StreamTransition {
     pub before_state_root: Commitment,
     pub after_state: StreamState,
     pub source_evidence_digest: Commitment,
-    pub relation_proof_digest: Commitment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_digest: Option<Commitment>,
     pub signature: Vec<u8>,
 }
 
@@ -170,9 +179,9 @@ impl StreamTransition {
             self.attestor_provider_id,
             self.before_state_root,
             self.source_evidence_digest,
-            self.relation_proof_digest,
         ]
         .contains(&ZERO)
+            || self.proof_digest == Some(ZERO)
         {
             return Err(ProviderError::InvalidStreamTransition);
         }

@@ -13,7 +13,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use aethel::prelude::*;
-use aethel::protocol::dekyx_core::SubjectKind;
+use aethel::protocol::{SettlementRail, SubjectKind};
+use aethel_rail_attested::{
+    sign, AttestedRail, Operator, OperatorStatus, RegisterOperator, SettledAction,
+    SettlementAttestation,
+};
 use aethel::servicing::DueInstallment;
 use aethel::tokenization::{LedgerRejection, RedemptionCondition, SupplyChange, TokenSeriesStatus};
 use aethel::types::id_key;
@@ -88,7 +92,7 @@ fn provider(byte: u8, capabilities: &[ProviderCapability]) -> RegisterProvider {
                 1,
             ),
             policy_registry_digest: id(byte + 80),
-            defmi_guarantor_id: None,
+            guarantee_authority: None,
             valid_from: 1,
             valid_until: 100_000,
             sequence: 0,
@@ -101,6 +105,7 @@ fn provider(byte: u8, capabilities: &[ProviderCapability]) -> RegisterProvider {
 fn stream_state() -> StreamState {
     StreamState {
         stream_id: id(20),
+        kind_digest: id(19),
         payer_commitment: id(21),
         payee_commitment: id(22),
         settlement_asset_id: id(23),
@@ -132,6 +137,7 @@ fn series() -> ReceivableSeries {
             subject_kind: SubjectKind::LegalEntity,
             required_qualifications: Vec::new(),
             accepted_issuer_namespace_digest: None,
+            accepted_stream_kind: None,
             allow_secondary_transfer: true,
             eligibility_policy_digest: id(37),
             claim_policy_digest: id(38),
@@ -226,7 +232,7 @@ fn a_receivable_flows_from_signed_stream_to_default_across_every_module() {
         attestor_provider_id: id(ATTESTOR),
         state: stream_state(),
         source_evidence_digest: id(31),
-        relation_proof_digest: id(32),
+        proof_digest: None,
         signature: Vec::new(),
     };
     // A provider cannot exercise a capability it was not registered for:
@@ -266,7 +272,7 @@ fn a_receivable_flows_from_signed_stream_to_default_across_every_module() {
         model_digest: id(53),
         policy_digest: id(54),
         decision_terms_commitment: id(55),
-        relation_proof_digest: id(56),
+        proof_digest: None,
         valid_until: 4_000,
         nonce: id(57),
         signature: Vec::new(),
@@ -274,13 +280,45 @@ fn a_receivable_flows_from_signed_stream_to_default_across_every_module() {
     sign_artifact(&mut decision, &key(100 + ASSESSOR)).unwrap();
     book.record_credit_decision(decision, 45).unwrap();
 
-    // --- Receivable issuance authorization -------------------------------
+    // --- Receivable issuance, settled on the attested rail -----------------
+    // The rail is a conventional settlement system: its operator signs what
+    // it did, the rail applies it, and only then does the book issue.
+    let mut rail = AttestedRail::new(&id(180));
+    rail.register_operator(RegisterOperator {
+        operation_id: id(181),
+        operator: Operator {
+            operator_id: id(182),
+            public_key: key(182).verifying_key().to_bytes(),
+            valid_from: 1,
+            valid_until: 100_000,
+            status: OperatorStatus::Active,
+        },
+    })
+    .unwrap();
+    let mut settled = SettlementAttestation {
+        attestation_id: id(183),
+        operator_id: id(182),
+        rail_id: rail.rail_id(),
+        instruction_digest: id(98),
+        action: SettledAction::Issue {
+            issuance_id: id(91),
+            request_id: id(50),
+            series_id: id(34),
+            receivable_reference: id(92),
+            face_value_commitment: id(94),
+            owner_commitment: id(36),
+            reservation_id: None,
+        },
+        settled_at: 50,
+        signature: Vec::new(),
+    };
+    sign::settlement(&mut settled, &key(182)).unwrap();
     let issuance = ReceivableIssuance {
         operation_id: id(90),
         issuance_id: id(91),
         request_id: id(50),
         series_id: id(34),
-        note_id: id(92),
+        receivable_reference: id(92),
         owner_commitment: id(36),
         face_value_commitment: id(94),
         before_stream_state_version: 1,
@@ -290,11 +328,17 @@ fn a_receivable_flows_from_signed_stream_to_default_across_every_module() {
         credit_decision_id: Some(id(52)),
         guarantee_id: None,
         funding_quote_id: None,
-        relation_proof_digest: id(97),
-        zkpi_digest: id(98),
+        evidence: settled.evidence().unwrap(),
         issued_at: 50,
     };
-    book.issue_receivable(issuance.clone(), 50).unwrap();
+    // Before the rail has applied the settlement, the book does not move.
+    assert!(matches!(
+        book.issue_receivable(&rail, issuance.clone(), &settled, 50),
+        Err(AethelError::Rail(_))
+    ));
+    rail.apply_settlement(settled.clone(), 50).unwrap();
+    book.issue_receivable(&rail, issuance.clone(), &settled, 50)
+        .unwrap();
     assert_eq!(book.stream(&id(20)).unwrap().state.version, 2);
     let recorded_series = book.series.get(&id_key(&id(34))).unwrap().clone();
 
@@ -331,10 +375,10 @@ fn a_receivable_flows_from_signed_stream_to_default_across_every_module() {
                 issuance_id: id(91),
                 token_series_id: id(60),
                 series_id: id(34),
-                note_id: id(92),
+                receivable_reference: id(92),
                 face_value_commitment: id(94),
                 authorized_units: 100,
-                authorization_digest: issuance.zkpi_digest,
+                authorization_digest: issuance.evidence.instruction_digest,
                 authorized_at: 50,
             },
             &issuance,
@@ -594,7 +638,7 @@ fn a_receivable_flows_from_signed_stream_to_default_across_every_module() {
         before_state_root: current.root().unwrap(),
         after_state: defaulted,
         source_evidence_digest: id(161),
-        relation_proof_digest: id(162),
+        proof_digest: None,
         signature: Vec::new(),
     };
     sign_artifact(&mut transition, &key(100 + ATTESTOR)).unwrap();

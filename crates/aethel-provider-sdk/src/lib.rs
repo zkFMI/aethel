@@ -4,8 +4,9 @@
 //! and that independent institutions plug into it: a stream attestor vouches
 //! for the stream's source data, a credit assessor underwrites it, a guarantor
 //! commits risk capital, a liquidity provider quotes an advance, a servicer
-//! observes payment and default, and a credential issuer vouches for a DeKYX
-//! issuer key. This crate is what such a provider builds against. It carries
+//! observes payment and default, and a credential issuer vouches for the key
+//! a qualification layer trusts. This crate is what such a provider builds
+//! against. It carries
 //!
 //! - the provider record: capabilities, artifact key with rotation history,
 //!   validity window, status, and the control operations that change them;
@@ -15,15 +16,17 @@
 //!   is active, under that provider's current key.
 //!
 //! It deliberately does not contain the Aethel state machine, any balance,
-//! any credential logic (DeKYX owns that), or any guarantee capacity (DeCCP
-//! owns that). A provider integrates with this crate alone; the protocol
-//! crate re-exports these types so existing callers are unaffected.
+//! any credential logic (a qualification port owns that), or any guarantee
+//! capacity (the guarantee rail owns that). Where an artifact names something
+//! a rail holds, it does so through the rail-neutral records of
+//! `aethel-types`: a [`GuaranteeBacking`], a [`FundingBacking`], a
+//! [`SettlementEvidence`]. A provider integrates with this crate alone; the
+//! protocol crate re-exports these types so existing callers are unaffected.
 
 #![forbid(unsafe_code)]
 
 mod artifacts;
 mod contract;
-mod credential;
 mod error;
 mod provider;
 mod stream;
@@ -36,7 +39,6 @@ pub use artifacts::{
     GuaranteeStatus, LossLayer,
 };
 pub use contract::{sign_artifact, ProviderRegistry, SignedArtifact};
-pub use credential::{PublishCredentialStatus, RegisterCredentialIssuer};
 pub use error::ProviderError;
 pub use provider::{
     sign_provider_statement, ProviderCapability, ProviderDefinition, ProviderStatus,
@@ -45,9 +47,7 @@ pub use provider::{
 };
 pub use stream::{RegisterStream, StreamState, StreamStatus, StreamTransition};
 
-/// DeKYX is re-exported so a credential-issuer provider builds its issuer
-/// definition with exactly the version this contract verifies against.
-pub use dekyx_core;
+pub use aethel_types::{FundingBacking, GuaranteeAuthority, GuaranteeBacking, SettlementEvidence};
 
 #[cfg(test)]
 mod tests {
@@ -80,7 +80,7 @@ mod tests {
             public_key: key.verifying_key().to_bytes(),
             artifact_key: test_support::key_record(key, id(2), 1),
             policy_registry_digest: id(3),
-            defmi_guarantor_id: None,
+            guarantee_authority: None,
             valid_from: 1,
             valid_until: 1_000,
             sequence: 0,
@@ -101,7 +101,7 @@ mod tests {
             model_digest: id(15),
             policy_digest: id(16),
             decision_terms_commitment: id(17),
-            relation_proof_digest: id(18),
+            proof_digest: Some(id(18)),
             valid_until: 500,
             nonce: id(19),
             signature: Vec::new(),
@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn guarantor_capability_needs_a_defmi_authority_and_nothing_else_may_carry_one() {
+    fn guarantor_capability_needs_a_rail_authority_and_nothing_else_may_carry_one() {
         let key = SigningKey::from_bytes(&id(101));
         let guarantor = definition(&key, &[ProviderCapability::Guarantor]);
         assert_eq!(
@@ -242,7 +242,10 @@ mod tests {
             Err(ProviderError::MissingGuaranteeAuthority)
         );
         let mut assessor = definition(&key, &[ProviderCapability::CreditAssessor]);
-        assessor.defmi_guarantor_id = Some(id(9));
+        assessor.guarantee_authority = Some(GuaranteeAuthority {
+            rail_id: id(8),
+            authority_id: id(9),
+        });
         assert_eq!(
             assessor.validate_initial(),
             Err(ProviderError::InvalidProvider)

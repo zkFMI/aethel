@@ -15,11 +15,13 @@
 //! | [`obligation_wallet`] | `aethel-obligation-wallet` | the obligor's schedule, pre-authorization, queue, and reconciliation |
 //! | [`servicing`] | `aethel-servicing` | payment evidence, delinquency, cure, and evidence-backed default |
 //!
-//! What Aethel does not own stays outside: DeKYX is the credential layer,
-//! DeCCP holds guarantee capacity and the loss waterfall, DeFMI is the cash,
-//! security, and receivable-token ledger, and zkPI is the typed settlement
-//! instruction. The module crates reach those systems through ports and
-//! digests, never by reimplementing them.
+//! What Aethel does not own stays outside, behind two ports: a settlement
+//! rail (the system that backs guarantees and funding and settles issuances,
+//! releases and claims) and a qualification port (who stands behind an
+//! anonymous line). zkFMI (zkPI, DeFMI, DeCCP, DeKYX) is one implementation
+//! of those ports, in `aethel-defmi-host` and `aethel-dekyx`;
+//! `aethel-rail-attested` is another, backed by operator-signed attestations.
+//! None of the module crates depends on zkFMI.
 
 #![forbid(unsafe_code)]
 
@@ -34,8 +36,9 @@ pub use aethel_types as types;
 /// The names a host adapter needs most often.
 pub mod prelude {
     pub use aethel_core::{
-        AethelBook, AethelError, ConfidentialArtifact, GuaranteeClaim, ReceivableIssuance,
-        ReceivableSeries, ReceivableStatus, RegisterSeries, RegisteredStream, SeriesPolicy,
+        AethelBook, AethelError, ConfidentialArtifact, GuaranteeClaim, QualificationPort,
+        ReceivableIssuance, ReceivableSeries, ReceivableStatus, RegisterSeries, RegisteredStream,
+        SeriesPolicy, SettlementRail,
     };
     pub use aethel_distribution::{
         CirculationRequest, DistributionBook, DistributionError, SettlementContext,
@@ -60,5 +63,9 @@ pub mod prelude {
         SupplyIntent, SupplyReceipt, TokenSeries, TokenizationBook, TokenizationError,
         TransferRestriction,
     };
-    pub use aethel_types::{Commitment, Identifier, MAX_UNIX_TIME, ZERO};
+    pub use aethel_types::{
+        Commitment, FundingBacking, GuaranteeAuthority, GuaranteeBacking, Identifier,
+        Qualification, QualificationRequest, RailId, SettlementEvidence, SubjectBinding,
+        SubjectKind, MAX_UNIX_TIME, ZERO,
+    };
 }

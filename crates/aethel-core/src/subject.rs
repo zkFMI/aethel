@@ -1,29 +1,23 @@
-//! Aethel's thin adapter onto DeKYX.
+//! What the book asks a qualification port about an anonymous line.
 //!
 //! Aethel keeps only what a receivable line needs: which provider vouches for
-//! a DeKYX issuer key, which provider artifact a presentation is bound to, and
-//! the DeKYX-produced binding stored beside that artifact. Issuer trust, key
-//! epochs, credential signatures, qualifications, revocation, and the
-//! zero-knowledge presentation belong to DeKYX and are not re-implemented here.
-//! The requests a credential-issuer provider submits (`RegisterCredentialIssuer`,
-//! `PublishCredentialStatus`) are part of the provider contract in
-//! `aethel-provider-sdk`.
+//! the credential issuer, which provider artifact a presentation is bound to,
+//! and the binding the port returns, stored beside that artifact. Issuer
+//! trust, key epochs, credential signatures, qualifications, revocation and
+//! the presentation itself belong to the port.
 
-use dekyx_aethel::{AethelEligibilityRequest, AethelSubjectBinding};
-use dekyx_core::{IssuerDefinition, PresentationContext};
 use sha2::{Digest, Sha256};
 
-use crate::{
-    AethelError, Commitment, CreditDecision, GuaranteeCommitment, Identifier, ReceivableSeries,
-    ZERO,
-};
+use aethel_types::{QualificationRequest, SubjectBinding};
+
+use crate::{AethelError, Commitment, CreditDecision, GuaranteeCommitment, Identifier, ReceivableSeries};
 
 const CREDIT_DECISION_ACTION_DOMAIN: &[u8] = b"AETHEL:SUBJECT-ACTION:CREDIT-DECISION:v1";
 const GUARANTEE_ACTION_DOMAIN: &[u8] = b"AETHEL:SUBJECT-ACTION:GUARANTEE:v1";
 
-/// The record Aethel stores for an anonymous line. It is produced only by
-/// DeKYX verification; Aethel never constructs one from unverified input.
-pub type ConfidentialSubjectBinding = AethelSubjectBinding;
+/// The record Aethel stores for an anonymous line. It is produced only by a
+/// qualification port; Aethel never constructs one from unverified input.
+pub type ConfidentialSubjectBinding = SubjectBinding;
 
 /// The provider artifact a subject presentation is bound to. The holder
 /// proves against the exact unsigned artifact, so a transcript cannot be moved
@@ -78,64 +72,29 @@ impl ConfidentialArtifact<'_> {
         Sha256::digest(domain).into()
     }
 
-    /// Exact DeKYX context the holder must present against for this artifact
-    /// on this series. The scope is the anonymous line (`request_id`).
-    pub fn presentation_context(
+    /// Exact request a holder must present against for this artifact on this
+    /// series, vouched for by `issuer_provider_id`. The scope is the anonymous
+    /// line (`request_id`); the audience is the Aethel domain of the series.
+    pub fn qualification_request(
         &self,
         series: &ReceivableSeries,
-    ) -> Result<PresentationContext, AethelError> {
+        issuer_provider_id: Identifier,
+    ) -> Result<QualificationRequest, AethelError> {
         if series.series_id != self.series_id() {
             return Err(AethelError::MismatchedArtifact);
         }
-        Ok(PresentationContext {
-            scope_digest: self.request_id(),
+        Ok(QualificationRequest {
+            request_id: self.request_id(),
+            issuer_provider_id,
+            subject_kind: series.policy.subject_kind,
+            policy_digest: series.policy.eligibility_policy_digest,
+            required_qualifications: series.policy.required_qualifications.clone(),
+            accepted_issuer_namespace_digest: series.policy.accepted_issuer_namespace_digest,
             audience_digest: series.aethel_domain_id,
             action_digest: self.action_digest(),
-            request_digest: self.statement()?,
+            artifact_digest: self.statement()?,
             challenge_nonce: self.nonce(),
             valid_until: self.valid_until(),
         })
     }
-
-    pub(crate) fn eligibility_request(
-        &self,
-        series: &ReceivableSeries,
-        issuer: &IssuerDefinition,
-    ) -> Result<AethelEligibilityRequest, AethelError> {
-        let context = self.presentation_context(series)?;
-        Ok(AethelEligibilityRequest {
-            request_id: context.scope_digest,
-            issuer_provider_id: issuer.issuer_id,
-            issuer_key_epoch: issuer.key_epoch,
-            issuer_namespace_digest: issuer.namespace_digest,
-            subject_kind: series.policy.subject_kind,
-            policy_digest: series.policy.eligibility_policy_digest,
-            required_qualifications: series.policy.required_qualifications.clone(),
-            audience_digest: context.audience_digest,
-            action_digest: context.action_digest,
-            artifact_digest: context.request_digest,
-            challenge_nonce: context.challenge_nonce,
-            valid_until: context.valid_until,
-        })
-    }
-}
-
-/// Shape check for a stored binding. Content is DeKYX's responsibility; this
-/// only refuses records that could not have come from a verification.
-pub(crate) fn binding_is_well_formed(binding: &ConfidentialSubjectBinding) -> bool {
-    ![
-        binding.request_id,
-        binding.issuer_provider_id,
-        binding.issuer_namespace_digest,
-        binding.subject_commitment,
-        binding.scope_digest,
-        binding.policy_digest,
-        binding.subject_nullifier,
-        binding.proof_digest,
-        binding.subject_line_id,
-    ]
-    .contains(&ZERO)
-        && binding.scope_digest == binding.request_id
-        && binding.issuer_key_epoch != 0
-        && binding.valid_until != 0
 }

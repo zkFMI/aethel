@@ -1,0 +1,20 @@
+[package]
+name = "aethel-rail-attested"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A settlement rail and a qualification port for Aethel backed by operator-signed attestations, with no zkFMI dependency"
+
+[dependencies]
+aethel-types.workspace = true
+aethel-provider-sdk.workspace = true
+aethel-core.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+aethel-provider-sdk = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true
+hex.workspace = true
