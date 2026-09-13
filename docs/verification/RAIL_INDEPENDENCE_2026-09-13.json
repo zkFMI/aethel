@@ -1,0 +1,48 @@
+{
+  "subject": "Aethel rail independence: ports, attested rail, feature-gated signature suite",
+  "design": "docs/RAIL_INDEPENDENCE_JA.md",
+  "source_commit": "b02ad78d956d670fe81e85a79b6ea3b8b173d3a1",
+  "remote": {
+    "host": "softbank-l40s (ngi-external022-vm1)",
+    "image": "rust:1.97-bookworm",
+    "rustc": "1.97.1 (8bab26f4f 2026-07-14)",
+    "cargo": "1.97.1 (c980f4866 2026-06-30)",
+    "started_at": "2026-09-13T04:07:49Z",
+    "completed_at": "2026-09-13T04:12:32Z",
+    "input_sha256": "73f25f2e1b2995edc4c68881e515edd00830f99a29b71ee26af2401289e47f24",
+    "log": "docs/verification/rail-independence-gates-20260913.log",
+    "log_sha256": "a7c1646e8256d41e29f5f15ec5aec9a4002c510c51753bfb86e44cc26ca8665d"
+  },
+  "gates": {
+    "cargo metadata --locked": "exit 0",
+    "cargo fmt --all -- --check": "exit 0",
+    "cargo test --workspace --locked": "exit 0, 74 tests passed across 33 test binaries",
+    "cargo clippy --workspace --all-targets --locked -- -D warnings": "exit 0",
+    "cargo build --workspace --release --locked": "exit 0"
+  },
+  "acceptance": {
+    "zkfmi_crates_in_normal_dependency_graph": {
+      "aethel": "none",
+      "aethel-types": "none",
+      "aethel-provider-sdk": "none",
+      "aethel-core": "none",
+      "aethel-tokenization": "none",
+      "aethel-distribution": "none",
+      "aethel-obligation-wallet": "none",
+      "aethel-servicing": "none",
+      "aethel-rail-attested": "none"
+    },
+    "same_path_on_two_rails": {
+      "zkfmi": "aethel-defmi-host reducer tests (real zkPI, DeCCP, DeKYX)",
+      "attested": "aethel-rail-attested/tests/rail.rs and aethel/tests/end_to_end.rs"
+    }
+  },
+  "local": {
+    "platform": "macOS, cargo 1.97.1",
+    "same four gates": "passed on the same commit before the remote run"
+  },
+  "not_covered": [
+    "no live chain, WAN, HSM or independent-operator deployment; single-host library and reducer tests only",
+    "old wire and snapshot forms are refused by design (record domains raised to v2)"
+  ]
+}

@@ -139,3 +139,45 @@ provider-sdk と obligation-wallet の鍵を `ArtifactKey { Ed25519 { public_key
 - 提供者の権限モデル（6 権限、非含意、停止・失効・鍵更新）。
 - 金額のコミットメント表現。
 - 回収管理と債務ウォレットの、有限で列挙された支払予定という前提（一括・周期の別は表現できる。無期限のストリームは対象外のまま）。
+
+## 7. 実装結果（2026-09-13）
+
+設計どおりに実装し、同日に 4 ゲートをローカル（macOS、cargo 1.97.1）と softbank-l40s（`rust:1.97-bookworm`）で通した。記録は §8。
+
+### 7.1 何が変わったか
+
+| クレート | 変更 |
+| --- | --- |
+| aethel-types | `SettlementEvidence`、`GuaranteeBacking`、`FundingBacking`、`GuaranteeAuthority`、`RailId`、`SubjectKind`、`Qualification`、`QualificationRequest`、`SubjectBinding` を追加 |
+| aethel-provider-sdk | DeKYX 依存を除去。`ArtifactKey`（Ed25519 / feature `hybrid` で zkfmi-crypto の KeyRecord）と `ArtifactSigner` を導入。`RegisterCredentialIssuer` / `PublishCredentialStatus` は aethel-dekyx へ移動。レコードの改名は §3.3 のとおり |
+| aethel-core | DeKYX 依存を除去。`ports` モジュールに `SettlementRail` と `QualificationPort`、5 つの Context 型。Book の API は §3.2 のとおり。`credential_issuers` と `consumed_presentations` は Book から消え、`used_presentations`（回線×成果物ごとの提示の再利用拒否）を追加 |
+| aethel-tokenization | `note_id` → `receivable_reference`、`authorization_digest` は `evidence.instruction_digest` と一致 |
+| aethel-obligation-wallet | `PaymentKey`（Ed25519 / feature `hybrid`）と `PaymentSigner`。`SignedPayment.key_id` は文字列 |
+| aethel-dekyx | `DeKyxQualification`（発行者ディレクトリ＋使用済み操作）が `QualificationPort` を実装。発行者登録・失効リスト公開は `ProviderRegistry` で権限と署名を検証してから適用 |
+| aethel-rail-attested（新設） | `AttestedRail`（オペレーター鍵、hold、予約、決済証明）が `SettlementRail` を、`AttestedQualification`（発行者鍵と署名付き資格証明）が `QualificationPort` を実装。zkFMI のクレートに依存しない |
+| aethel-defmi-host | `DefmiRail`（DeFMI 台帳状態への参照）が `SettlementRail` を実装。zkPI 検証と note・hold・予約・entitlement の突合を execution 層から移した。DeKYX の状態は `aethel.dekyx.v1` 名前空間へ。`State::split()` で台帳・Book・DeCCP・DeKYX を同時に借りる。provider-sdk の `hybrid` feature を要求 |
+
+### 7.2 設計からの差分
+
+- 金額表現（§3 で「変えない」とした点）はそのまま。証明ダイジェストだけ `Option` にした。
+- 提示の再生防止は、DeKYX の `PresentationLedger`（nullifier×context）を Book 側の `used_presentations`（nullifier×成果物ダイジェスト×nonce）に置き換えた。同じ意味をレール中立に表している。
+- `record_confidential_*` は呼び出し側から発行者 provider id を受け取る。提示の型がポートごとに違うので、Book は提示の中身を読まない。
+- DeFMI レールでは発行の証跡の `instruction_digest` と `settlement_digest` が同じ zkPI wire ダイジェストになる（指図の受理が決済そのものだから）。解放は zkPI を持たないので witness は `DefmiWitness::Release`。
+
+### 7.3 受入基準の照合
+
+- `cargo tree -p <業務クレート> --edges normal` に zkFMI 組織のクレートは現れない（9 クレートすべて、§8 のログ）。
+- 4 ゲートはローカルと remote の両方で通過。
+- 同じ業務経路を二つのレールで通した: zkFMI は `aethel-defmi-host` の reducer テスト（実 zkPI・DeCCP・DeKYX）、attested は `aethel-rail-attested/tests/rail.rs`（発行・解放・請求・匿名回線）と `aethel/tests/end_to_end.rs`。
+- 拒否の基準: 未適用の証跡、他レールを名乗る証跡、方針が求める保証のない発行、期限切れ、二重登録、二重反映、権限外の署名、失効した発行者鍵。テストで確認。
+- 旧 wire・snapshot との互換は切った（ドメイン文字列を v2 に上げた）。
+
+## 8. 検証記録
+
+- ソース: commit `b02ad78`（署名スイートの feature 化まで）。文書の追記はその後のコミット。
+- ローカル（macOS、cargo 1.97.1）: 4 ゲート通過、74 テスト。
+- softbank-l40s、`rust:1.97-bookworm`、cargo 1.97.1: 2026-09-13T04:07:49Z 開始、04:12:32Z 完了、結果 PASS。`cargo metadata --locked`、`cargo fmt --check`、`cargo test --workspace --locked`（74 テスト）、`cargo clippy --all-targets -D warnings`、`cargo build --release --locked` がすべて exit 0。9 クレートの通常依存グラフに zkFMI 組織のクレートなし。
+- 入力の sha256: `73f25f2e1b2995edc4c68881e515edd00830f99a29b71ee26af2401289e47f24`（`*.rs`、`Cargo.toml`、`Cargo.lock` の一覧）。
+- ログ: `docs/verification/rail-independence-gates-20260913.log`、receipt: `docs/verification/RAIL_INDEPENDENCE_2026-09-13.json`。
+
+これは決定的なライブラリ・reducer テストと依存分離の記録である。稼働チェーン、WAN、HSM、独立運営者での実行はしていない。
