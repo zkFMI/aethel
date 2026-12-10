@@ -91,6 +91,9 @@ impl ServicingTerms {
 /// A signed observation that units were paid against one installment. The
 /// signer is a servicer or the stream's attestor; `source_evidence_digest`
 /// names the settlement receipt or source record the observation rests on.
+/// One source may allocate to several installments, but only one observation
+/// per source and installment is counted. Multiple allocations to the same
+/// installment need distinct source records or one aggregated observation.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PaymentEvidence {
@@ -206,13 +209,21 @@ impl ServicingBook {
         Ok(digest(SERVICING_BOOK_DOMAIN, self)?)
     }
 
-    /// Units observed paid against one installment.
+    /// Units observed paid against one installment in a validated book.
     pub fn paid_units(&self, sequence: u64) -> u64 {
+        self.checked_paid_units(sequence)
+            .expect("servicing book has an unrepresentable payment total")
+    }
+
+    /// Checked total for callers inspecting a possibly unvalidated book.
+    pub fn checked_paid_units(&self, sequence: u64) -> Result<u64, ServicingError> {
         self.evidence
             .values()
             .filter(|evidence| evidence.installment_sequence == sequence)
-            .map(|evidence| evidence.paid_units)
-            .sum()
+            .try_fold(0u64, |total, evidence| {
+                total.checked_add(evidence.paid_units)
+            })
+            .ok_or(ServicingError::ArithmeticOverflow)
     }
 
     /// Installments whose grace period has ended at `now` without full payment.
@@ -256,11 +267,20 @@ impl ServicingBook {
             .installment(evidence.installment_sequence)
             .ok_or(ServicingError::UnknownInstallment)?;
         let key = id_key(&evidence.evidence_id);
-        if self.evidence.contains_key(&key) {
+        if self.evidence.contains_key(&key)
+            || self.evidence.values().any(|existing| {
+                existing.installment_sequence == evidence.installment_sequence
+                    && existing.source_evidence_digest == evidence.source_evidence_digest
+            })
+        {
             return Err(ServicingError::Replay);
         }
+        self.checked_paid_units(evidence.installment_sequence)?
+            .checked_add(evidence.paid_units)
+            .ok_or(ServicingError::ArithmeticOverflow)?;
         self.consume_operation(&evidence.operation_id)?;
         self.evidence.insert(key, evidence);
+        self.default_evidence = None;
         self.evaluate(now);
         Ok(statement)
     }
@@ -298,18 +318,26 @@ impl ServicingBook {
             return Ok(existing.clone());
         }
         self.evaluate(now);
-        let ServicingStatus::Delinquent { since, missed } = &self.status else {
+        let evidence = self.derive_default_evidence(now)?;
+        self.default_evidence = Some(evidence.clone());
+        Ok(evidence)
+    }
+
+    fn derive_default_evidence(&self, now: u64) -> Result<DefaultEvidence, ServicingError> {
+        let missed = self.missed(now);
+        let Some(first) = missed.first() else {
             return Err(ServicingError::DefaultUnsupported);
         };
+        let since = first.due_at.saturating_add(self.terms.grace_seconds);
         if missed.len() < self.terms.default_after_missed as usize
             || now < since.saturating_add(self.terms.cure_window_seconds)
         {
             return Err(ServicingError::DefaultUnsupported);
         }
-        let first = self
-            .terms
-            .installment(missed[0])
-            .expect("missed installments come from the schedule");
+        let missed_sequences = missed
+            .iter()
+            .map(|installment| installment.sequence)
+            .collect::<Vec<_>>();
         let evidence_root = digest(
             PAYMENT_EVIDENCE_DOMAIN,
             &self.evidence.keys().collect::<Vec<_>>(),
@@ -318,7 +346,7 @@ impl ServicingBook {
             DEFAULT_EVENT_DOMAIN,
             &(
                 self.terms.stream_id,
-                missed,
+                &missed_sequences,
                 first.due_at,
                 now,
                 evidence_root,
@@ -328,21 +356,20 @@ impl ServicingBook {
             DEFAULT_REASON_DOMAIN,
             &(
                 "missed installments beyond grace and cure window",
-                missed.len() as u64,
+                missed_sequences.len() as u64,
                 self.terms.grace_seconds,
                 self.terms.cure_window_seconds,
             ),
         )?;
         let evidence = DefaultEvidence {
             stream_id: self.terms.stream_id,
-            missed_sequences: missed.clone(),
+            missed_sequences,
             first_missed_due_at: first.due_at,
             evaluated_at: now,
             evidence_root,
             event_digest,
             reason_digest,
         };
-        self.default_evidence = Some(evidence.clone());
         Ok(evidence)
     }
 
@@ -402,6 +429,11 @@ impl ServicingBook {
             .default_evidence
             .as_ref()
             .ok_or(ServicingError::UnsupportedDefault)?;
+        if self.derive_default_evidence(evidence.evaluated_at).as_ref() != Ok(evidence)
+            || self.derive_default_evidence(now).is_err()
+        {
+            return Err(ServicingError::UnsupportedDefault);
+        }
         if attestation.stream_id != evidence.stream_id
             || attestation.event_digest != evidence.event_digest
             || attestation.reason_digest != evidence.reason_digest
@@ -420,18 +452,33 @@ impl ServicingBook {
 
     pub fn validate(&self) -> Result<(), ServicingError> {
         self.terms.validate()?;
+        let mut sources = BTreeSet::new();
+        let mut paid = BTreeMap::<u64, u64>::new();
         for (key, evidence) in &self.evidence {
             evidence.statement()?;
+            let total = paid.entry(evidence.installment_sequence).or_default();
+            *total = total
+                .checked_add(evidence.paid_units)
+                .ok_or(ServicingError::InvalidState)?;
             if key != &id_key(&evidence.evidence_id)
                 || evidence.stream_id != self.terms.stream_id
                 || self
                     .terms
                     .installment(evidence.installment_sequence)
                     .is_none()
+                || !sources.insert((
+                    evidence.installment_sequence,
+                    evidence.source_evidence_digest,
+                ))
                 || !self
                     .used_operations
                     .contains(&id_key(&evidence.operation_id))
             {
+                return Err(ServicingError::InvalidState);
+            }
+        }
+        if let Some(evidence) = &self.default_evidence {
+            if self.derive_default_evidence(evidence.evaluated_at).as_ref() != Ok(evidence) {
                 return Err(ServicingError::InvalidState);
             }
         }
@@ -497,6 +544,8 @@ pub enum ServicingError {
     Provider(ProviderError),
     #[error("operation or evidence was already recorded")]
     Replay,
+    #[error("payment evidence total exceeds the supported unit range")]
+    ArithmeticOverflow,
 }
 
 impl From<EncodingError> for ServicingError {
@@ -605,7 +654,7 @@ mod tests {
             installment_sequence: sequence,
             paid_units: units,
             observed_at: at,
-            source_evidence_digest: id(9),
+            source_evidence_digest: id(200 + sequence as u8 + provider),
             signature: Vec::new(),
         };
         sign_artifact(&mut evidence, &SigningKey::from_bytes(&id(key_seed))).unwrap();
@@ -749,5 +798,125 @@ mod tests {
             Err(ServicingError::UnsupportedDefault)
         );
         assert_eq!(book.status, ServicingStatus::Performing);
+    }
+
+    #[test]
+    fn one_settlement_source_is_counted_once_even_with_distinct_observation_ids() {
+        let registry = registry();
+        let mut book = ServicingBook::new(terms()).unwrap();
+        let first = evidence(5, 105, 1, 20, 120);
+        book.record_payment_evidence(first.clone(), &registry, 121)
+            .unwrap();
+        let mut duplicate = evidence(1, 101, 1, 20, 122);
+        duplicate.source_evidence_digest = first.source_evidence_digest;
+        sign_artifact(&mut duplicate, &SigningKey::from_bytes(&id(101))).unwrap();
+        assert_eq!(
+            book.record_payment_evidence(duplicate, &registry, 123),
+            Err(ServicingError::Replay)
+        );
+        assert_eq!(book.paid_units(1), 20);
+
+        let mut batch_allocation = evidence(1, 101, 2, 20, 125);
+        batch_allocation.source_evidence_digest = first.source_evidence_digest;
+        sign_artifact(&mut batch_allocation, &SigningKey::from_bytes(&id(101))).unwrap();
+        book.record_payment_evidence(batch_allocation, &registry, 126)
+            .unwrap();
+        assert_eq!(book.paid_units(2), 20);
+
+        let mut duplicate_snapshot = book.clone();
+        let mut duplicate = evidence(1, 101, 1, 10, 127);
+        duplicate.evidence_id = id(240);
+        duplicate.operation_id = id(241);
+        duplicate.source_evidence_digest = first.source_evidence_digest;
+        sign_artifact(&mut duplicate, &SigningKey::from_bytes(&id(101))).unwrap();
+        duplicate_snapshot
+            .used_operations
+            .insert(id_key(&duplicate.operation_id));
+        duplicate_snapshot
+            .evidence
+            .insert(id_key(&duplicate.evidence_id), duplicate);
+        assert_eq!(
+            duplicate_snapshot.validate(),
+            Err(ServicingError::InvalidState)
+        );
+    }
+
+    #[test]
+    fn a_legitimate_overpayment_remains_recordable() {
+        let registry = registry();
+        let mut book = ServicingBook::new(terms()).unwrap();
+        book.record_payment_evidence(evidence(5, 105, 1, 30, 120), &registry, 121)
+            .unwrap();
+        book.record_payment_evidence(evidence(1, 101, 1, 20, 122), &registry, 123)
+            .unwrap();
+        assert_eq!(book.paid_units(1), 50);
+        assert!(book.validate().is_ok());
+    }
+
+    #[test]
+    fn an_unrepresentable_payment_total_is_rejected_before_mutation_and_on_restore() {
+        let registry = registry();
+        let mut book = ServicingBook::new(terms()).unwrap();
+        book.record_payment_evidence(evidence(5, 105, 1, u64::MAX, 120), &registry, 121)
+            .unwrap();
+        assert_eq!(book.paid_units(1), u64::MAX);
+        let next = evidence(1, 101, 1, 1, 122);
+        let before = book.clone();
+        assert_eq!(
+            book.record_payment_evidence(next.clone(), &registry, 123),
+            Err(ServicingError::ArithmeticOverflow)
+        );
+        assert_eq!(book, before);
+
+        let mut invalid = before;
+        invalid.used_operations.insert(id_key(&next.operation_id));
+        invalid.evidence.insert(id_key(&next.evidence_id), next);
+        assert_eq!(
+            invalid.checked_paid_units(1),
+            Err(ServicingError::ArithmeticOverflow)
+        );
+        assert_eq!(invalid.validate(), Err(ServicingError::InvalidState));
+    }
+
+    #[test]
+    fn incoming_payment_invalidates_a_pending_default_candidate() {
+        let registry = registry();
+        let mut book = ServicingBook::new(terms()).unwrap();
+        book.default_evidence(211).unwrap();
+        let mut attestation = book
+            .draft_default_attestation(id(60), id(61), id(5), 3, id(62), 212)
+            .unwrap();
+        sign_artifact(&mut attestation, &SigningKey::from_bytes(&id(105))).unwrap();
+
+        book.record_payment_evidence(evidence(5, 105, 1, 40, 212), &registry, 213)
+            .unwrap();
+        book.record_payment_evidence(evidence(5, 105, 2, 40, 213), &registry, 214)
+            .unwrap();
+        assert_eq!(book.status, ServicingStatus::Cured { at: 214 });
+        assert!(book.default_evidence.is_none());
+        assert_eq!(
+            book.accept_default_attestation(attestation, &registry, 215),
+            Err(ServicingError::UnsupportedDefault)
+        );
+        assert!(book.validate().is_ok());
+    }
+
+    #[test]
+    fn restored_stale_default_candidate_is_rejected_at_acceptance() {
+        let registry = registry();
+        let mut book = ServicingBook::new(terms()).unwrap();
+        book.default_evidence(211).unwrap();
+        let mut attestation = book
+            .draft_default_attestation(id(60), id(61), id(5), 3, id(62), 212)
+            .unwrap();
+        sign_artifact(&mut attestation, &SigningKey::from_bytes(&id(105))).unwrap();
+        let payment = evidence(5, 105, 1, 40, 212);
+        book.used_operations.insert(id_key(&payment.operation_id));
+        book.evidence.insert(id_key(&payment.evidence_id), payment);
+        assert_eq!(book.validate(), Err(ServicingError::InvalidState));
+        assert_eq!(
+            book.accept_default_attestation(attestation, &registry, 213),
+            Err(ServicingError::UnsupportedDefault)
+        );
     }
 }
