@@ -10,8 +10,11 @@ use serde_json::{Map, Value};
 
 mod clearing_state;
 mod execution;
+pub mod incoming_payment;
 mod methods;
+pub mod onchain_servicing;
 pub mod rail;
+pub mod servicing_payment;
 pub mod state;
 pub mod transaction;
 
@@ -25,6 +28,28 @@ pub struct AethelRuntime;
 impl ApplicationRuntime for AethelRuntime {
     fn validate_state(&self, ledger: &LedgerState) -> Result<(), String> {
         state::State::from_ledger(ledger.clone()).map(|_| ())
+    }
+
+    fn query(&self, ledger: &LedgerState, params: &Map<String, Value>) -> Result<Value, String> {
+        defmi_avalanche_vm::application::require_keys(
+            params,
+            &["application", "method", "streamID"],
+        )?;
+        if params.get("application").and_then(Value::as_str) != Some(APPLICATION_ID)
+            || params.get("method").and_then(Value::as_str) != Some("servicing")
+        {
+            return Err("unknown Aethel public query".into());
+        }
+        let stream: [u8; 32] = hex::decode(
+            params["streamID"]
+                .as_str()
+                .ok_or("streamID must be hexadecimal")?,
+        )
+        .map_err(|_| "invalid streamID")?
+        .try_into()
+        .map_err(|_| "streamID must be 32 bytes")?;
+        let state = state::State::from_ledger(ledger.clone())?;
+        state.servicing.snapshot(&state, stream)
     }
 
     fn execute(

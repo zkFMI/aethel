@@ -13,6 +13,8 @@ underlying payment semantics.
 This repository contains the deterministic Rust state machine for that process.
 It is a research implementation and has not been audited for production use.
 
+The DeFMI host can assess confidential installments against finalized native receipts and payments posted on-chain by the contractual creditor. [On-chain servicing and guarantee claims (Japanese)](docs/ONCHAIN_SERVICING_JA.md)
+
 ## What Aethel provides
 
 - Registration and versioned state transitions for signed payment streams.

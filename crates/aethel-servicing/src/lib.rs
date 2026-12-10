@@ -183,6 +183,9 @@ pub struct DefaultEvidence {
 pub struct ServicingBook {
     pub terms: ServicingTerms,
     pub evidence: BTreeMap<String, PaymentEvidence>,
+    /// Verified transfers whose full amount belongs to exactly one installment.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub fully_allocated_sources: BTreeSet<Commitment>,
     pub status: ServicingStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_evidence: Option<DefaultEvidence>,
@@ -197,6 +200,7 @@ impl ServicingBook {
         Ok(Self {
             terms,
             evidence: BTreeMap::new(),
+            fully_allocated_sources: BTreeSet::new(),
             status: ServicingStatus::Performing,
             default_evidence: None,
             accepted_attestation: None,
@@ -267,7 +271,10 @@ impl ServicingBook {
             .installment(evidence.installment_sequence)
             .ok_or(ServicingError::UnknownInstallment)?;
         let key = id_key(&evidence.evidence_id);
-        if self.evidence.contains_key(&key)
+        if self
+            .fully_allocated_sources
+            .contains(&evidence.source_evidence_digest)
+            || self.evidence.contains_key(&key)
             || self.evidence.values().any(|existing| {
                 existing.installment_sequence == evidence.installment_sequence
                     && existing.source_evidence_digest == evidence.source_evidence_digest
@@ -282,6 +289,31 @@ impl ServicingBook {
         self.evidence.insert(key, evidence);
         self.default_evidence = None;
         self.evaluate(now);
+        Ok(statement)
+    }
+
+    /// Apply the full, verified amount of one transfer to its signed installment.
+    /// Legacy observations can still allocate other sources across installments.
+    pub fn record_fully_allocated_payment<R: ProviderRegistry>(
+        &mut self,
+        evidence: PaymentEvidence,
+        registry: &R,
+        now: u64,
+    ) -> Result<Commitment, ServicingError> {
+        let source = evidence.source_evidence_digest;
+        let mut prior = self
+            .evidence
+            .values()
+            .filter(|entry| entry.source_evidence_digest == source);
+        let statement = if let Some(existing) = prior.next() {
+            if prior.next().is_some() || existing != &evidence {
+                return Err(ServicingError::Replay);
+            }
+            existing.statement()?
+        } else {
+            self.record_payment_evidence(evidence, registry, now)?
+        };
+        self.fully_allocated_sources.insert(source);
         Ok(statement)
     }
 
@@ -453,8 +485,16 @@ impl ServicingBook {
     pub fn validate(&self) -> Result<(), ServicingError> {
         self.terms.validate()?;
         let mut sources = BTreeSet::new();
+        let mut full_sources_seen = BTreeSet::new();
         let mut paid = BTreeMap::<u64, u64>::new();
         for (key, evidence) in &self.evidence {
+            if self
+                .fully_allocated_sources
+                .contains(&evidence.source_evidence_digest)
+                && !full_sources_seen.insert(evidence.source_evidence_digest)
+            {
+                return Err(ServicingError::InvalidState);
+            }
             evidence.statement()?;
             let total = paid.entry(evidence.installment_sequence).or_default();
             *total = total
@@ -476,6 +516,9 @@ impl ServicingBook {
             {
                 return Err(ServicingError::InvalidState);
             }
+        }
+        if full_sources_seen != self.fully_allocated_sources {
+            return Err(ServicingError::InvalidState);
         }
         if let Some(evidence) = &self.default_evidence {
             if self.derive_default_evidence(evidence.evaluated_at).as_ref() != Ok(evidence) {
@@ -839,6 +882,32 @@ mod tests {
             duplicate_snapshot.validate(),
             Err(ServicingError::InvalidState)
         );
+    }
+
+    #[test]
+    fn a_fully_applied_transfer_cannot_fund_another_installment_even_after_restore() {
+        let registry = registry();
+        let mut book = ServicingBook::new(terms()).unwrap();
+        let first = evidence(5, 105, 1, 40, 120);
+        book.record_fully_allocated_payment(first.clone(), &registry, 121)
+            .unwrap();
+        let mut restored: ServicingBook =
+            serde_json::from_slice(&serde_json::to_vec(&book).unwrap()).unwrap();
+        restored.validate().unwrap();
+        let root = restored.root().unwrap();
+        restored
+            .record_fully_allocated_payment(first.clone(), &registry, 122)
+            .unwrap();
+        let mut duplicate = evidence(5, 105, 2, 40, 123);
+        duplicate.source_evidence_digest = first.source_evidence_digest;
+        sign_artifact(&mut duplicate, &SigningKey::from_bytes(&id(105))).unwrap();
+        assert_eq!(
+            restored.record_payment_evidence(duplicate, &registry, 124),
+            Err(ServicingError::Replay)
+        );
+        assert_eq!(restored.root().unwrap(), root);
+        restored.evidence.clear();
+        assert_eq!(restored.validate(), Err(ServicingError::InvalidState));
     }
 
     #[test]

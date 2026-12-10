@@ -20,6 +20,17 @@ pub(crate) fn execute(
         "defmivm.issueAethelStream" => {
             aethel::register_stream(state, params, authorizer, timestamp)
         }
+        "defmivm.issueAethelServicing" => {
+            require_keys(params, &["request", "approval", "expectedBeforeRoot"])?;
+            let request: crate::onchain_servicing::ServicingCommand =
+                aethel::domain_field(params, "request")?;
+            let statement = request.statement()?;
+            authorize(state, params, statement, authorizer)?;
+            aethel::ensure_global_operation_unused(state, request.operation_id)?;
+            crate::onchain_servicing::apply(state, request.action, timestamp)?;
+            aethel::record_global_operation(state, request.operation_id, statement);
+            Ok(statement)
+        }
         "defmivm.issueAethelStreamTransition" => {
             aethel::transition_stream(state, params, authorizer, timestamp)
         }

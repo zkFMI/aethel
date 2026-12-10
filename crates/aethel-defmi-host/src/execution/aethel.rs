@@ -105,6 +105,20 @@ pub(super) fn transition_stream(
         ProviderCapability::StreamAttestor,
         timestamp,
     )?;
+    if request.after_state.status == aethel_core::StreamStatus::Defaulted {
+        if let Some(proven) = state
+            .servicing
+            .current_assessment(state, request.after_state.stream_id)?
+        {
+            if request.source_evidence_digest != proven.event_digest
+                || request.after_state.as_of < proven.evaluated_at
+            {
+                return Err(
+                    "default transition does not name the current on-chain shortfall".into(),
+                );
+            }
+        }
+    }
     state
         .aethel
         .transition_stream(request.clone(), timestamp)
@@ -504,6 +518,7 @@ pub(super) fn record_default(
         ProviderCapability::Servicer,
         timestamp,
     )?;
+    require_current_shortfall(state, &request)?;
     state
         .aethel
         .record_default(request.clone(), timestamp)
@@ -512,20 +527,70 @@ pub(super) fn record_default(
     Ok(statement)
 }
 
+fn require_current_shortfall(
+    state: &State,
+    attestation: &DefaultAttestation,
+) -> Result<(), String> {
+    if let Some(proven) = state
+        .servicing
+        .current_assessment(state, attestation.stream_id)?
+    {
+        if attestation.event_digest != proven.event_digest
+            || attestation.reason_digest != proven.reason_digest
+            || attestation.observed_at < proven.evaluated_at
+        {
+            return Err("default attestation does not name the current on-chain shortfall".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn claim_guarantee(
     state: &mut State,
     params: &Map<String, Value>,
     authorizer: &QuorumAuthorizer,
     timestamp: u64,
 ) -> Result<[u8; 32], String> {
-    require_keys(
-        params,
-        &["request", "zkpi", "approval", "expectedBeforeRoot"],
-    )?;
     let request: GuaranteeClaim = domain_field(params, "request")?;
+    let attestation = state
+        .aethel
+        .default_attestations
+        .get(&id_key(&request.default_attestation_id))
+        .ok_or("claim references an unknown default attestation")?;
+    require_current_shortfall(state, attestation)?;
+    let stream = id_key(&attestation.stream_id);
+    let allocations = if state.servicing.books.contains_key(&stream) {
+        require_keys(
+            params,
+            &[
+                "request",
+                "zkpi",
+                "allocations",
+                "approval",
+                "expectedBeforeRoot",
+            ],
+        )?;
+        Some(domain_field::<
+            Vec<crate::onchain_servicing::ClaimAllocation>,
+        >(params, "allocations")?)
+    } else {
+        require_keys(
+            params,
+            &["request", "zkpi", "approval", "expectedBeforeRoot"],
+        )?;
+        None
+    };
     let statement = request.statement().map_err(|error| error.to_string())?;
     authorize(state, params, statement, authorizer)?;
     ensure_global_operation_unused(state, request.operation_id)?;
+    if let Some(allocations) = allocations {
+        state
+            .servicing
+            .books
+            .get_mut(&stream)
+            .ok_or("collection book is absent")?
+            .allocate_claim(&request, &allocations)?;
+    }
     let raw = base64_field(params, "zkpi")?;
     let instruction = DefmiRail { ledger: state }.verify_instruction(&raw, timestamp)?;
     let book = consume_deccp_guarantee(state, &request, timestamp)?;

@@ -18,12 +18,14 @@ pub use crate::clearing_state::ClearingState;
 
 const BOOK: &str = "aethel.book.v1";
 const CLEARING: &str = "aethel.clearing.v1";
+const SERVICING: &str = "aethel.servicing.v1";
 const DEKYX: &str = "aethel.dekyx.v1";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct State {
     ledger: LedgerState,
     pub aethel: AethelBook,
+    pub servicing: crate::onchain_servicing::OnchainServicing,
     pub deccp: Option<ClearingState>,
     /// DeKYX issuer directory and status lists: the qualification port's state.
     pub dekyx: DeKyxQualification,
@@ -62,13 +64,14 @@ impl State {
         if ledger
             .application_states
             .keys()
-            .any(|key| key != BOOK && key != CLEARING && key != DEKYX)
+            .any(|key| key != BOOK && key != CLEARING && key != DEKYX && key != SERVICING)
         {
             return Err("Aethel host cannot validate an unknown application namespace".into());
         }
         let state = Self {
             aethel: read(&ledger, BOOK)?.unwrap_or_default(),
             deccp: read(&ledger, CLEARING)?,
+            servicing: read(&ledger, SERVICING)?.unwrap_or_default(),
             dekyx: read(&ledger, DEKYX)?.unwrap_or_default(),
             ledger,
         };
@@ -85,6 +88,13 @@ impl State {
         self.ledger.application_states.remove(BOOK);
         self.ledger.application_states.remove(CLEARING);
         self.ledger.application_states.remove(DEKYX);
+        self.ledger.application_states.remove(SERVICING);
+        if self.servicing != Default::default() {
+            self.ledger.application_states.insert(
+                SERVICING.into(),
+                serde_json::to_vec(&self.servicing).map_err(|e| e.to_string())?,
+            );
+        }
         if !self.dekyx.is_empty() {
             self.ledger.application_states.insert(
                 DEKYX.into(),
@@ -108,6 +118,7 @@ impl State {
 
     pub fn validate(&self) -> Result<(), String> {
         self.ledger.validate()?;
+        self.servicing.validate(self)?;
         self.aethel.validate().map_err(|error| error.to_string())?;
         if let Some(clearing) = &self.deccp {
             clearing

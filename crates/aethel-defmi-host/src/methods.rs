@@ -1,6 +1,7 @@
 pub const METHODS: &[&str] = &[
     "defmivm.issueAethelProvider",
     "defmivm.issueAethelStream",
+    "defmivm.issueAethelServicing",
     "defmivm.issueAethelStreamTransition",
     "defmivm.issueAethelSeries",
     "defmivm.issueAethelCredentialIssuer",

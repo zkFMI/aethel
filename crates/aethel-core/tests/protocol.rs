@@ -1074,6 +1074,30 @@ fn a_claim_consumes_a_bound_guarantee_only_against_an_attested_default() {
     sign_artifact(&mut attestation, &servicer, 1);
     book.record_default(attestation, 53).unwrap();
 
+    // A later stream transition invalidates the default's bound version/root.
+    // The old attestation cannot be used after the stream advances.
+    let mut advanced_book = book.clone();
+    let before_advance = advanced_book.stream(&id(20)).unwrap().state.clone();
+    let mut advanced = before_advance.clone();
+    advanced.version += 1;
+    advanced.as_of += 1;
+    advanced.status = StreamStatus::Closed;
+    let mut advance = aethel_core::StreamTransition {
+        operation_id: id(121),
+        attestor_provider_id: id(1),
+        before_state_root: before_advance.root().unwrap(),
+        after_state: advanced,
+        source_evidence_digest: id(122),
+        proof_digest: None,
+        signature: Vec::new(),
+    };
+    sign_artifact(&mut advance, &attestor, 1);
+    advanced_book.transition_stream(advance, 54).unwrap();
+    assert_eq!(
+        advanced_book.claim_guarantee(&rail, claim(120, 55), &consumed, 55),
+        Err(AethelError::InvalidDefaultAttestation)
+    );
+
     // The rail must have consumed the hold; then the guarantee is claimed once.
     let before = book.clone();
     assert!(matches!(

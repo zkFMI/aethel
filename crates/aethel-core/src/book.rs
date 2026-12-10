@@ -796,6 +796,13 @@ impl AethelBook {
             return Err(AethelError::MismatchedArtifact);
         }
         let stream = self.stream(&series.stream_id)?;
+        if stream.state.status != crate::StreamStatus::Defaulted
+            || default.stream_state_version != stream.state.version
+            || default.stream_state_root != stream.state.root()?
+            || default.observed_at > now
+        {
+            return Err(AethelError::InvalidDefaultAttestation);
+        }
         let credit = issuance
             .credit_decision_id
             .map(|id| self.decision(&id))

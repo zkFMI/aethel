@@ -537,6 +537,17 @@ pub enum Reconciliation {
     UnknownPayment,
 }
 
+/// Failure from the verified receipt entrypoint. `reconcile` remains the
+/// local projection update; callers receiving external receipts should use
+/// `reconcile_verified_with` so the source check runs before state changes.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum VerifiedReconcileError {
+    #[error(transparent)]
+    Wallet(#[from] WalletError),
+    #[error("settlement receipt verification failed: {0}")]
+    Verification(String),
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ObligationWallet {
@@ -784,6 +795,12 @@ impl ObligationWallet {
             return Err(WalletError::InvalidReceipt);
         }
         let key = id_key(&receipt.payment_id);
+        if self.receipts.values().any(|existing| {
+            existing.receipt_digest == receipt.receipt_digest
+                && existing.payment_id != receipt.payment_id
+        }) {
+            return Err(WalletError::Replay);
+        }
         let Some(entry) = self.queue.get_mut(&key) else {
             return Ok(Reconciliation::UnknownPayment);
         };
@@ -811,6 +828,49 @@ impl ObligationWallet {
         };
         self.receipts.insert(key, receipt);
         Ok(Reconciliation::Matched)
+    }
+
+    /// Verifies a receipt against the queued signed payment before applying it.
+    /// The verifier returns only after checking the authoritative settlement
+    /// record; the wallet then rechecks the payment signature at settlement
+    /// time and applies the receipt through the same idempotent path.
+    pub fn reconcile_verified_with<F>(
+        &mut self,
+        payment_id: &Identifier,
+        verify: F,
+    ) -> Result<Reconciliation, VerifiedReconcileError>
+    where
+        F: FnOnce(&SignedPayment) -> Result<SettlementReceipt, String>,
+    {
+        let key = id_key(payment_id);
+        let Some(entry) = self.queue.get(&key) else {
+            return Ok(Reconciliation::UnknownPayment);
+        };
+        let receipt = verify(&entry.payment).map_err(VerifiedReconcileError::Verification)?;
+        if receipt.payment_id != *payment_id {
+            return Err(VerifiedReconcileError::Verification(
+                "verified receipt names another payment".into(),
+            ));
+        }
+        let authorization = self
+            .authorizations
+            .get(&id_key(&entry.payment.payment.authorization_id))
+            .ok_or(WalletError::InvalidState)?;
+        entry
+            .payment
+            .verify(authorization, receipt.finalized_at)
+            .map_err(|error| VerifiedReconcileError::Verification(error.to_string()))?;
+        if self
+            .receipts
+            .get(&key)
+            .is_some_and(|existing| existing != &receipt)
+        {
+            return Err(VerifiedReconcileError::Verification(
+                "accepted DeFMI receipt differs from the wallet's prior receipt".into(),
+            ));
+        }
+        self.reconcile(receipt)
+            .map_err(VerifiedReconcileError::Wallet)
     }
 
     /// Units the authoritative side has confirmed settled. Derived from
@@ -1223,6 +1283,7 @@ mod tests {
         assert_eq!(wallet.settled_units().unwrap(), 40);
         let mut other = receipt;
         other.payment_id = id(5);
+        other.receipt_digest = id(81);
         assert_eq!(wallet.reconcile(other), Ok(Reconciliation::UnknownPayment));
         assert_eq!(
             wallet
@@ -1232,6 +1293,58 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![2]
         );
+    }
+
+    #[test]
+    fn one_authoritative_receipt_cannot_be_allocated_to_two_payments() {
+        let mut wallet = wallet();
+        wallet.enqueue(signed(&wallet, 1, 1, 50), 50).unwrap();
+        wallet.enqueue(signed(&wallet, 2, 5, 50), 50).unwrap();
+        let receipt = SettlementReceipt {
+            payment_id: id(1),
+            receipt_digest: id(80),
+            settled_units: 40,
+            finalized_at: 65,
+        };
+        assert_eq!(
+            wallet.reconcile(receipt.clone()),
+            Ok(Reconciliation::Matched)
+        );
+        let reused = SettlementReceipt {
+            payment_id: id(5),
+            ..receipt
+        };
+        assert_eq!(wallet.reconcile(reused), Err(WalletError::Replay));
+        assert_eq!(wallet.settled_units().unwrap(), 40);
+    }
+
+    #[test]
+    fn verified_receipt_entrypoint_checks_before_mutating_the_wallet() {
+        let mut wallet = wallet();
+        wallet.enqueue(signed(&wallet, 1, 1, 50), 50).unwrap();
+        let before = wallet.clone();
+        let result = wallet.reconcile_verified_with(&id(1), |_payment| {
+            Ok(SettlementReceipt {
+                payment_id: id(1),
+                receipt_digest: id(80),
+                settled_units: 40,
+                finalized_at: 65,
+            })
+        });
+        assert_eq!(result, Ok(Reconciliation::Matched));
+        assert_eq!(wallet.settled_units().unwrap(), 40);
+
+        let mut wallet = before;
+        let result = wallet
+            .reconcile_verified_with(&id(1), |_payment| Err("unaccepted DeFMI operation".into()));
+        assert_eq!(
+            result,
+            Err(VerifiedReconcileError::Verification(
+                "unaccepted DeFMI operation".into()
+            ))
+        );
+        assert_eq!(wallet.receipts.len(), 0);
+        assert_eq!(wallet.settled_units().unwrap(), 0);
     }
 
     #[test]
