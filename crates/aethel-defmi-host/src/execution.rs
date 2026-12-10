@@ -85,3 +85,6 @@ pub(crate) fn execute(
 mod aethel_tests;
 #[cfg(test)]
 mod deccp_tests;
+
+#[cfg(test)]
+mod servicing_claim_tests;

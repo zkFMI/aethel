@@ -486,6 +486,15 @@ pub(super) fn base_state() -> (State, SigningKey) {
 
 #[test]
 fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
+    guaranteed_receivable_lifecycle(None);
+}
+
+#[test]
+fn registered_onchain_shortfall_authorizes_the_full_cover_claim_and_allocation() {
+    guaranteed_receivable_lifecycle(Some(super::servicing_claim_tests::contract()));
+}
+
+fn guaranteed_receivable_lifecycle(collection: Option<crate::onchain_servicing::CollectionTerms>) {
     let (authorizer, signers) = committee();
     let (mut state, quote_signer) = base_state();
     let (credential_admin, _) = purpose_key(205);
@@ -569,7 +578,10 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
             payee_commitment: id(36),
             settlement_asset_id: id(20),
             source_domain_digest: id(37),
-            terms_digest: id(38),
+            terms_digest: collection
+                .as_ref()
+                .map(|c| c.digest().unwrap())
+                .unwrap_or(id(38)),
             event_root: id(39),
             accrued_commitment: id(40),
             paid_commitment: [0; 32],
@@ -594,6 +606,9 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
         21,
     )
     .unwrap();
+    if let Some(terms) = &collection {
+        super::servicing_claim_tests::register(&mut state, &authorizer, &signers, terms);
+    }
 
     let series = RegisterSeries {
         operation_id: id(44),
@@ -1604,6 +1619,9 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
     .unwrap();
 
     let current_stream = state.aethel.stream(&id(34)).unwrap().state.clone();
+    let assessment = collection.as_ref().map(|terms| {
+        super::servicing_claim_tests::assess(&mut state, &authorizer, &signers, terms)
+    });
     let mut defaulted_stream = current_stream.clone();
     defaulted_stream.event_root = id(101);
     defaulted_stream.as_of = 26;
@@ -1614,7 +1632,10 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
         attestor_provider_id: id(31),
         before_state_root: current_stream.root().unwrap(),
         after_state: defaulted_stream,
-        source_evidence_digest: id(99),
+        source_evidence_digest: assessment
+            .as_ref()
+            .map(|a| a.event_digest)
+            .unwrap_or(id(99)),
         proof_digest: Some(id(100)),
         signature: Vec::new(),
     };
@@ -1638,8 +1659,14 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
         stream_id: id(34),
         stream_state_version: defaulted_stream.version,
         stream_state_root: defaulted_stream.root().unwrap(),
-        event_digest: id(104),
-        reason_digest: id(105),
+        event_digest: assessment
+            .as_ref()
+            .map(|a| a.event_digest)
+            .unwrap_or(id(104)),
+        reason_digest: assessment
+            .as_ref()
+            .map(|a| a.reason_digest)
+            .unwrap_or(id(105)),
         observed_at: 27,
         signature: Vec::new(),
     };
@@ -1821,7 +1848,25 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
         },
         claimed_at: 28,
     };
-    apply_claim_request(&mut state, &authorizer, &signers, &claim, &claim_zkpi, 28).unwrap();
+    if let Some(a) = &assessment {
+        let before = state.root();
+        assert!(
+            apply_claim_request(&mut state, &authorizer, &signers, &claim, &claim_zkpi, 28)
+                .is_err()
+        );
+        assert_eq!(before, state.root());
+        super::servicing_claim_tests::claim(
+            &mut state,
+            &authorizer,
+            &signers,
+            &claim,
+            &claim_zkpi,
+            a,
+            face_blinding,
+        );
+    } else {
+        apply_claim_request(&mut state, &authorizer, &signers, &claim, &claim_zkpi, 28).unwrap();
+    }
 
     assert!(state.aethel.providers.contains_key(&hex::encode(id(31))));
     assert!(state.aethel.streams.contains_key(&hex::encode(id(34))));
@@ -1853,7 +1898,10 @@ fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
     // Ten Aethel transactions, the DeKYX issuer registration and status
     // publication, the three DeCCP transactions, and the second guarantee
     // with its release.
-    assert_eq!(state.transition_count, 19);
+    assert_eq!(
+        state.transition_count,
+        if collection.is_some() { 22 } else { 19 }
+    );
     state.validate().unwrap();
 
     // DeCCP consumed the bound hold through the claim's DeFMI settlement, and
