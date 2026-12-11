@@ -220,15 +220,31 @@ mod tests {
         )
     }
 
-    /// A ledger on which a spend over `ring` under `secret`'s serial was
-    /// accepted with `held` as its only output, and the transferor's evidence
-    /// that the serial belongs to `issued`.
-    fn transferred(
+    fn record(ledger: &mut State, output: &NoteOutput) {
+        ledger.notes.insert(
+            id_key(&output.note_id),
+            NoteRecord {
+                asset_id: output.asset_id,
+                one_time: output.one_time,
+                value_commitment: output.value_commitment,
+                ephemeral: output.ephemeral,
+                encrypted_opening: output.encrypted_opening.clone(),
+                lock_id: output.lock_id,
+            },
+        );
+    }
+
+    /// Record on `ledger` the accepted order `operation`: one spend over
+    /// `ring` under `secret`'s serial that left `outputs`. Returns the order
+    /// with the transferor's evidence that the serial belongs to `consumed`.
+    fn settle(
+        ledger: &mut State,
+        operation: u8,
         ring: &[&NoteOutput],
-        issued: &NoteOutput,
+        consumed: &NoteOutput,
         secret: &Scalar,
-        held: &NoteOutput,
-    ) -> (State, NoteAssignment) {
+        outputs: &[&NoteOutput],
+    ) -> NoteAssignment {
         let members = ring.iter().map(|note| note.note_id).collect::<Vec<_>>();
         let spend = NoteSpend {
             asset_id: ASSET,
@@ -237,11 +253,11 @@ mod tests {
             serial_point: note_nullifier(secret).compress().to_bytes(),
             input_lock_id: [0; 32],
             proof_digest: [9; 32],
-            outputs: vec![held.clone()],
+            outputs: outputs.iter().copied().cloned().collect(),
         };
         let order = NoteSettlementOrder {
-            operation_id: [1; 32],
-            nullifier: [2; 32],
+            operation_id: [operation; 32],
+            nullifier: [operation + 1; 32],
             deadline: 10,
             payment_instruction_digest: [3; 32],
             market_statement_digest: [4; 32],
@@ -250,7 +266,6 @@ mod tests {
             consolidated_output: None,
         };
         let statement = order.statement().unwrap();
-        let mut ledger = State::default();
         ledger
             .operations
             .insert(id_key(&order.operation_id), statement);
@@ -263,21 +278,25 @@ mod tests {
                 statement,
             },
         );
-        for output in ring.iter().copied().chain([held]) {
-            ledger.notes.insert(
-                id_key(&output.note_id),
-                NoteRecord {
-                    asset_id: output.asset_id,
-                    one_time: output.one_time,
-                    value_commitment: output.value_commitment,
-                    ephemeral: output.ephemeral,
-                    encrypted_opening: output.encrypted_opening.clone(),
-                    lock_id: output.lock_id,
-                },
-            );
+        for output in ring.iter().chain(outputs).copied() {
+            record(ledger, output);
         }
-        let ownership = ConsumedOwnerProof::prove(statement, issued.note_id, secret).unwrap();
-        (ledger, NoteAssignment { order, ownership })
+        let ownership = ConsumedOwnerProof::prove(statement, consumed.note_id, secret).unwrap();
+        NoteAssignment { order, ownership }
+    }
+
+    /// A ledger on which a spend over `ring` under `secret`'s serial was
+    /// accepted with `held` as its only output, and the transferor's evidence
+    /// that the serial belongs to `issued`.
+    fn transferred(
+        ring: &[&NoteOutput],
+        issued: &NoteOutput,
+        secret: &Scalar,
+        held: &NoteOutput,
+    ) -> (State, NoteAssignment) {
+        let mut ledger = State::default();
+        let assignment = settle(&mut ledger, 1, ring, issued, secret, &[held]);
+        (ledger, assignment)
     }
 
     #[test]
@@ -319,6 +338,89 @@ mod tests {
             verify_chain(&ledger, ASSET, issued.note_id, held.note_id, &[assignment]).unwrap_err(),
             "assignment ring holds another note under the same one-time key"
         );
+    }
+
+    #[test]
+    fn each_transfer_in_turn_links_the_issued_note_to_its_latest_holder() {
+        let (issued, first_secret) = note(&Wallet::new(&mut OsRng), 11);
+        let (decoy, _) = note(&Wallet::new(&mut OsRng), 12);
+        let (passed_on, second_secret) = note(&Wallet::new(&mut OsRng), 13);
+        let (held, _) = note(&Wallet::new(&mut OsRng), 14);
+        let mut ledger = State::default();
+        let first = settle(
+            &mut ledger,
+            1,
+            &[&decoy, &issued],
+            &issued,
+            &first_secret,
+            &[&passed_on],
+        );
+        // The issued note stays on the ledger once spent, so a later spend
+        // may have it in its ring.
+        let second = settle(
+            &mut ledger,
+            11,
+            &[&issued, &passed_on],
+            &passed_on,
+            &second_secret,
+            &[&held],
+        );
+        let chain = |assignments: &[&NoteAssignment]| {
+            let assignments = assignments.iter().copied().cloned().collect::<Vec<_>>();
+            verify_chain(&ledger, ASSET, issued.note_id, held.note_id, &assignments)
+        };
+
+        chain(&[&first, &second]).unwrap();
+        assert_eq!(
+            chain(&[&first]).unwrap_err(),
+            "guaranteed note does not lead to the holder's note"
+        );
+        // The second transfer has the issued note in its ring and spent
+        // another note: its serial is not the issued note's.
+        assert_eq!(
+            chain(&[&second]).unwrap_err(),
+            "settled serial does not belong to the guaranteed note"
+        );
+        // The transfers are followed in the order given, so both of them in
+        // the wrong order stop at the same place.
+        assert_eq!(
+            chain(&[&second, &first]).unwrap_err(),
+            "settled serial does not belong to the guaranteed note"
+        );
+        assert_eq!(
+            chain(&[&first, &second, &second]).unwrap_err(),
+            "assignment does not spend the previous receivable"
+        );
+    }
+
+    #[test]
+    fn a_transfer_that_splits_the_note_is_not_an_assignment() {
+        let (issued, secret) = note(&Wallet::new(&mut OsRng), 11);
+        let (decoy, _) = note(&Wallet::new(&mut OsRng), 12);
+        let (part, _) = note(&Wallet::new(&mut OsRng), 13);
+        let (rest, _) = note(&Wallet::new(&mut OsRng), 14);
+        let mut ledger = State::default();
+        let split = settle(
+            &mut ledger,
+            1,
+            &[&decoy, &issued],
+            &issued,
+            &secret,
+            &[&part, &rest],
+        );
+        for held in [&part, &rest] {
+            assert_eq!(
+                verify_chain(
+                    &ledger,
+                    ASSET,
+                    issued.note_id,
+                    held.note_id,
+                    std::slice::from_ref(&split)
+                )
+                .unwrap_err(),
+                "assignment must transfer the whole receivable"
+            );
+        }
     }
 
     #[test]

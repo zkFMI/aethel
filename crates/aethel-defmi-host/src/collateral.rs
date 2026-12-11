@@ -242,3 +242,6 @@ impl SuccessorFace {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod successor_tests;

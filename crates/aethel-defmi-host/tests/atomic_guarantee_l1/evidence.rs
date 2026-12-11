@@ -1,5 +1,5 @@
 use super::accounts::Accounts;
-use super::claim::{ClaimInputs, Installment, FIRST_CLAIM};
+use super::claim::{ClaimInputs, Holding, Installment, FIRST_CLAIM};
 use super::claim_settlement::ClaimCash;
 use super::draw;
 use super::facility::Facility;
@@ -193,8 +193,7 @@ pub fn draw_and_report(
             verifier: &verifier,
             frost_keys: &frost_keys,
             frost_public: &frost_public,
-            receivable_notes: &receivable_note_fixtures,
-            receivable_note_index: 0,
+            holding: Holding::issued(notes, 0),
             service_terms: &service_terms,
             installment: Installment {
                 due,

@@ -5,15 +5,16 @@
 //! All writes go through the ordinary quorum-authorized application RPC. The
 //! note openings, FROST shares, and verifier signing material stay in memory.
 
-use super::native_notes::{self, CsdNoteFixtureSet};
 use super::network::Network;
+use super::note_issuance::IssuedNotes;
 use super::{approval_json, frost_sign, id, now, rpc, state_root, threshold_range, wire, Opened};
 use aethel_core::{
     DefaultAttestation, GuaranteeClaim, GuaranteeCommitment, ReceivableIssuance, ReceivableSeries,
     SettlementEvidence,
 };
 use aethel_defmi_host::{
-    collateral::{claim_intent, settlement_digest, GuaranteeSettlement},
+    collateral::{claim_intent, settlement_digest, GuaranteeSettlement, SuccessorFace},
+    note_assignment::NoteAssignment,
     onchain_servicing::{
         prove_amount, prove_claim_limit, AmountPurpose, Assessment, ClaimAllocation,
         ClaimLimitProof, ClaimLimitWitness, CollectionTerms,
@@ -34,7 +35,8 @@ use curve25519_dalek::{
     scalar::Scalar,
 };
 use defmi::{
-    notes::{RecoverySlot, Wallet},
+    note_chain::NoteOutput,
+    notes::{NoteLedger, Opening, RecoverySlot, Wallet},
     settlement_verifier::SettlementVerifierConfig,
 };
 use rand_core::OsRng;
@@ -57,6 +59,47 @@ pub(super) const FIRST_CLAIM: ClaimSeeds = ClaimSeeds {
     instruction: 0xd3,
 };
 
+/// The receivable note a claim spends, as its holder's wallet has it.
+#[derive(Clone, Copy)]
+pub(super) struct Holding<'a> {
+    /// The holder's copy of the note ledger. It holds every note of `ring`.
+    pub ledger: &'a NoteLedger,
+    /// The notes the spend is proved over, in order. `note` is one of them.
+    pub ring: &'a [NoteOutput],
+    pub note: &'a NoteOutput,
+    pub wallet: &'a Wallet,
+    pub opening: &'a Opening,
+    /// What came with the note if it reached its holder by transfer. `None`
+    /// offers the note as the one the issuance named.
+    pub transferred: Option<&'a Transferred>,
+}
+
+/// What the holder of a transferred receivable was handed with it.
+pub(super) struct Transferred {
+    /// Every whole transfer from the issued note to the held one, in order,
+    /// each with its transferor's proof of which note it spent.
+    pub assignments: Vec<NoteAssignment>,
+    /// The blinding of the issued note's face value. The claim proves the
+    /// held note carries that face under a blinding of its own.
+    pub issued_blinding: Scalar,
+}
+
+impl<'a> Holding<'a> {
+    /// Receivable note `index` in the wallet the CSD issued it to.
+    pub fn issued(notes: &'a IssuedNotes, index: usize) -> Self {
+        let fixtures = &notes.receivable_note_fixtures;
+        let note = &fixtures.notes[index];
+        Self {
+            ledger: &fixtures.ledger,
+            ring: &notes.receivable_ring,
+            note: &note.output,
+            wallet: &note.wallet,
+            opening: &note.opening,
+            transferred: None,
+        }
+    }
+}
+
 /// The installment as the creditor's books hold it when the claim is
 /// prepared: what is due, what has been paid, and what earlier claims have
 /// already recovered. The claim's proofs are made against these amounts.
@@ -78,8 +121,7 @@ pub(super) struct ClaimInputs<'a> {
     pub verifier: &'a SettlementVerifierConfig,
     pub frost_keys: &'a BTreeMap<frost::Identifier, frost::keys::KeyPackage>,
     pub frost_public: &'a frost::keys::PublicKeyPackage,
-    pub receivable_notes: &'a CsdNoteFixtureSet,
-    pub receivable_note_index: usize,
+    pub holding: Holding<'a>,
     pub service_terms: &'a CollectionTerms,
     pub installment: Installment,
     /// What the claim draws from the guarantee.
@@ -91,8 +133,9 @@ pub(super) struct ClaimInputs<'a> {
 }
 
 /// A claim with everything it needs to be offered: the request, its zkPI, the
-/// native note spend that hands the guarantor its recovery, and the proofs
-/// that the amount is the lesser of the coverage and the shortfall left.
+/// native note spend that hands the guarantor its recovery, the proofs that
+/// the amount is the lesser of the coverage and the shortfall left, and, for
+/// a transferred note, the proof that it is the issued receivable.
 pub(super) struct PreparedClaim {
     pub claim: GuaranteeClaim,
     pub amount: Opened,
@@ -114,10 +157,9 @@ pub(super) struct PreparedClaim {
 /// on a state the chain no longer holds.
 pub(super) fn prepare(args: &ClaimInputs<'_>) -> PreparedClaim {
     let client = &args.net.peers[0];
-    let (note, ring) =
-        native_notes::receivable_material(args.receivable_notes, args.receivable_note_index)
-            .unwrap();
-    let face_value = note.opening.value;
+    let holding = &args.holding;
+    let note = holding.note;
+    let face_value = holding.opening.value;
     let recipient = CompressedRistretto(args.recipient_handle)
         .decompress()
         .expect("recipient handle must be a compressed Ristretto point");
@@ -144,17 +186,17 @@ pub(super) fn prepare(args: &ClaimInputs<'_>) -> PreparedClaim {
     };
     let intent = claim_intent(&claim).unwrap();
     let spend = defmi_avalanche_vm::application_note::ReceivableSpend::build_recovery(
-        &args.receivable_notes.ledger,
-        note.output.note_id,
-        &ring,
-        note.output.asset_id,
+        holding.ledger,
+        note.note_id,
+        holding.ring,
+        note.asset_id,
         [0; 32],
         [0; 32],
-        &note.opening,
+        holding.opening,
         &[
-            (args.recovery_wallet.address.clone(), claim_value),
+            (args.recovery_wallet.address, claim_value),
             (
-                note.wallet.address.clone(),
+                holding.wallet.address,
                 face_value
                     .checked_sub(claim_value)
                     .expect("a claim cannot exceed the receivable it spends"),
@@ -253,7 +295,7 @@ pub(super) fn prepare(args: &ClaimInputs<'_>) -> PreparedClaim {
         eligible_commitment: stream.eligible_commitment,
         before_pledged_commitment: stream.pledged_commitment,
         after_pledged_commitment: stream.pledged_commitment,
-        receivable_note_id: note.output.note_id,
+        receivable_note_id: note.note_id,
         settlement_asset_id: stream.settlement_asset_id,
         credit: ProviderReference::absent(),
         guarantee: ProviderReference {
@@ -327,15 +369,27 @@ pub(super) fn prepare(args: &ClaimInputs<'_>) -> PreparedClaim {
         )
         .unwrap(),
     };
+    // A transferred note is offered with every transfer that led to it and
+    // a proof that it still carries the face value the issuance named.
+    let successor_face = holding.transferred.map(|transferred| {
+        SuccessorFace::prove(
+            intent,
+            [args.issuance.receivable_reference, note.note_id],
+            [args.issuance.face_value_commitment, note.value_commitment],
+            holding.opening.blinding - transferred.issued_blinding,
+            transferred.assignments.clone(),
+        )
+        .expect("the held note and the issued note must open to the same face value")
+    });
     PreparedClaim {
         claim,
         amount: args.claim,
-        receivable_note_id: note.output.note_id,
+        receivable_note_id: note.note_id,
         statement,
         settlement: GuaranteeSettlement {
             spend,
             other_covered: Vec::new(),
-            successor_face: None,
+            successor_face,
         },
         spend_digest,
         draw_digest,

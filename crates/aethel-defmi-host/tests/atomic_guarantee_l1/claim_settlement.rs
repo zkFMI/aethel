@@ -4,7 +4,6 @@
 //! and the servicing book all record it in the block that accepted it.
 
 use super::claim::{ClaimInputs, PreparedClaim};
-use super::native_notes;
 use super::network::Network;
 use super::{rpc, settled_root, state_root, wait_accepted, Balance, Opened};
 use aethel_core::GuaranteeCommitment;
@@ -47,8 +46,8 @@ pub(super) struct Settled {
 }
 
 /// Submit a prepared claim and require the cash movement the rules give it,
-/// on every validator: the escrow empties, the creditor's account receives
-/// the claim, and the funding account receives the coverage the claim left.
+/// on every validator: the escrow empties, the account the claim names
+/// receives it, and the funding account receives the coverage the claim left.
 pub(super) fn settle(
     net: &Network,
     guarantee: &GuaranteeCommitment,
@@ -79,7 +78,7 @@ pub(super) fn settle(
         cash.source,
     );
     let recipient_before = before(
-        "the creditor's account before the claim",
+        "the recipient's account before the claim",
         cash.recipient_handle,
         cash.recipient,
     );
@@ -110,7 +109,7 @@ pub(super) fn settle(
         source_expected,
     );
     let recipient_after = after(
-        "the creditor's account after the claim",
+        "the recipient's account after the claim",
         cash.recipient_handle,
         recipient_expected,
     );
@@ -202,7 +201,7 @@ pub(super) fn observe(
     );
     assert_eq!(
         cash_draw.recipient, args.recipient_handle,
-        "the draw must be paid to the creditor account the claim names"
+        "the draw must be paid to the account the claim names"
     );
     assert_eq!(
         cash_draw.returned,
@@ -249,13 +248,11 @@ pub(super) fn observe(
     // The retained note's blinding is fresh, so its commitment cannot be
     // recomputed from the input. What each side holds is what its own wallet
     // opens from the notes the chain confirmed.
-    let (note, _) =
-        native_notes::receivable_material(args.receivable_notes, args.receivable_note_index)
-            .unwrap();
+    let holding = &args.holding;
     let key = Pedersen::new(b"qomm:defmi:v1");
     let confirmed_notes = [&recovery_note[0], &retained_note[0]];
     let recovered_units = received_units(args.recovery_wallet, &confirmed_notes, &key);
-    let retained_units = received_units(&note.wallet, &confirmed_notes, &key);
+    let retained_units = received_units(holding.wallet, &confirmed_notes, &key);
     assert_eq!(
         recovered_units,
         vec![prepared.amount.value],
@@ -263,10 +260,12 @@ pub(super) fn observe(
     );
     assert_eq!(
         retained_units,
-        vec![note.opening.value - prepared.amount.value],
-        "the creditor's wallet must open exactly the receivable the draw left"
+        vec![holding.opening.value - prepared.amount.value],
+        "the holder's wallet must open exactly the receivable the draw left"
     );
-    let nullifier = note_nullifier(&note.opening.serial).compress().to_bytes();
+    let nullifier = note_nullifier(&holding.opening.serial)
+        .compress()
+        .to_bytes();
     let spent_input = nullifier_snapshots(peers, nullifier);
     assert_peers("spent receivable nullifier", &spent_input, &root);
     assert!(
@@ -321,13 +320,13 @@ pub(super) fn draw_report(
         "rootBefore":settled.root_before,"rootAfter":settled.root_after,
         "escrowHandle":hex::encode(settled.escrow_handle),
         "cashAccounts":{"before":settled.accounts_before,"after":settled.accounts_after},
-        "unitsAfter":{"fundingAccount":settled.source_after.funds.value,"creditorAccount":settled.recipient_after.funds.value},
+        "unitsAfter":{"fundingAccount":settled.source_after.funds.value,"recipientAccount":settled.recipient_after.funds.value},
         "facilityDraw":observed.cash_draw,"clearing":observed.clearing,
         "funding":observed.funding,"escrow":observed.escrow,"servicing":observed.servicing,
         "nativeNoteSettlement":{"recoveryOutput":observed.recovery_note,"retainedReceivableOutput":observed.retained_note,
             "spentInputSerial":observed.spent_input,
             "unitsOpenedByGuarantorRecoveryWallet":observed.recovered_units,
-            "unitsOpenedByCreditorWallet":observed.retained_units},
+            "unitsOpenedByHolderWallet":observed.retained_units},
     })
 }
 
@@ -420,14 +419,19 @@ pub(super) fn require_account(
     snapshots
 }
 
-fn note_snapshots(peers: &[AvalancheRpcClient], note_id: [u8; 32]) -> Vec<Value> {
+/// A note as every validator answers it.
+pub(super) fn note_snapshots(peers: &[AvalancheRpcClient], note_id: [u8; 32]) -> Vec<Value> {
     peers
         .iter()
         .map(|peer| rpc(peer, "defmivm.note", json!({"noteID":hex::encode(note_id)})))
         .collect()
 }
 
-fn nullifier_snapshots(peers: &[AvalancheRpcClient], serial_point: [u8; 32]) -> Vec<Value> {
+/// Whether a note's serial has been used, as every validator answers it.
+pub(super) fn nullifier_snapshots(
+    peers: &[AvalancheRpcClient],
+    serial_point: [u8; 32],
+) -> Vec<Value> {
     peers
         .iter()
         .map(|peer| {

@@ -34,6 +34,16 @@
 //! refused claim once it was recorded, the draw, and the final state as each
 //! validator answers it.
 //!
+//! `a_transferred_receivable_draws_the_guarantee_for_its_new_holder` is one
+//! guarantee and a receivable whose note passes to another holder, by an
+//! ordinary note settlement, before the default. `EVIDENCE_DIR` receives
+//! `l1-transferred-claim.json`: every receipt, the transfer as every
+//! validator answers it and as the new holder's wallet reads it, the four
+//! refused claims (the former holder's, the new holder's without the record
+//! of its transfer, another note's under that record, and the new holder's
+//! with a face proof made for another claim), the new holder's draw, and the
+//! final state as each validator answers it.
+//!
 //! Give the network a host built by `cargo build --release -p
 //! aethel-defmi-host --bin aethel-defmi-host` and copied out of `target`
 //! before any test runs: `cargo test` puts its own build of the host at the
@@ -81,6 +91,8 @@ mod native_payment;
 mod network;
 #[path = "atomic_guarantee_l1/note_issuance.rs"]
 mod note_issuance;
+#[path = "atomic_guarantee_l1/note_transfer.rs"]
+mod note_transfer;
 #[path = "atomic_guarantee_l1/provider.rs"]
 mod provider;
 #[path = "atomic_guarantee_l1/registry.rs"]
@@ -91,6 +103,8 @@ mod servicing;
 mod split_recovery;
 #[path = "support/mod.rs"]
 mod support;
+#[path = "atomic_guarantee_l1/transferred_claim.rs"]
+mod transferred_claim;
 
 use chain::{
     approval_json, evidence_dir, frost_key_packages, frost_sign, id, issue, now, purpose_key,
@@ -181,4 +195,15 @@ fn a_native_repayment_is_counted_before_the_guarantee_pays() {
     let accounts = accounts::open_accounts(&net, &registered);
     let streamed = provider::register_stream(&net, &registered, &accounts);
     native_payment::run(&net, &registered, &notes, &accounts, &streamed);
+}
+
+#[test]
+#[ignore = "requires the dedicated five-validator network and the parent API build"]
+fn a_transferred_receivable_draws_the_guarantee_for_its_new_holder() {
+    let net = network::connect("transferred-claim");
+    let registered = registry::register(&net);
+    let notes = note_issuance::issue_notes(&net, &registered, [100, 100, 100, 100]);
+    let accounts = accounts::open_accounts(&net, &registered);
+    let streamed = provider::register_stream(&net, &registered, &accounts);
+    transferred_claim::run(&net, &registered, &notes, &accounts, &streamed);
 }

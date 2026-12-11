@@ -17,7 +17,7 @@
 //! chain to accept recovers the 30 the payment left.
 
 use super::accounts::{open_account, Accounts};
-use super::claim::{self, ClaimInputs, ClaimSeeds, Installment, FIRST_CLAIM};
+use super::claim::{self, ClaimInputs, ClaimSeeds, Holding, Installment, FIRST_CLAIM};
 use super::claim_settlement::{
     self, assert_peers, draw_report, ClaimCash, EMPTIED_ESCROW, STALE_SHORTFALL_REFUSAL,
 };
@@ -229,8 +229,7 @@ pub fn run(
         verifier: &cleared.verifier,
         frost_keys: &cleared.frost_keys,
         frost_public: &cleared.frost_public,
-        receivable_notes: &notes.receivable_note_fixtures,
-        receivable_note_index: 0,
+        holding: Holding::issued(notes, 0),
         service_terms: &streamed.service_terms,
         installment: Installment {
             due,

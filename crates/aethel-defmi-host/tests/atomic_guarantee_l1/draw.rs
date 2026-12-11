@@ -94,7 +94,7 @@ pub(super) fn run(args: ClaimInputs<'_>, cash: ClaimCash, evidence_dir: &Path) -
             "afterReplay":accounts_after_replay},
         "nativeNoteSettlement":{"recoveryOutput":observed.recovery_note,"retainedReceivableOutput":observed.retained_note,
             "spentInputSerial":observed.spent_input,
-            "unitsOpenedByGuarantorRecoveryWallet":observed.recovered_units,"unitsOpenedByCreditorWallet":observed.retained_units},
+            "unitsOpenedByGuarantorRecoveryWallet":observed.recovered_units,"unitsOpenedByHolderWallet":observed.retained_units},
         "atomicState":{"txID":settled.tx["txID"],"blockID":settled.tx["blockID"],"height":settled.tx["height"],
             "stateRoot":root_after,"facilityDraw":observed.cash_draw,"clearing":observed.clearing,
             "servicing":observed.servicing},

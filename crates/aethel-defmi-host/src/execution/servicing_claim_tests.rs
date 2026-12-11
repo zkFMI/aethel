@@ -1,6 +1,7 @@
-use super::aethel_tests::{apply_fields, apply_request, id};
+use super::aethel_tests::{apply_fields, apply_request, id, rpc_value};
 use crate::{
-    collateral::GuaranteeSettlement,
+    collateral::{GuaranteeSettlement, SuccessorFace},
+    note_assignment::{ConsumedOwnerProof, NoteAssignment},
     onchain_servicing::*,
     state::{id_key, State},
 };
@@ -8,7 +9,11 @@ use aethel_core::GuaranteeClaim;
 use aethel_provider_sdk::{sign_provider_statement, test_support};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use curve25519_dalek::scalar::Scalar;
-use defmi::{facility::QuorumAuthorizer, governance::GovernanceSigner};
+use defmi::{
+    facility::QuorumAuthorizer,
+    governance::GovernanceSigner,
+    note_chain::{NoteSettlementOrder, NoteSpend},
+};
 use defmi_avalanche_vm::state::AccountRecord;
 use ed25519_dalek::SigningKey;
 use serde_json::json;
@@ -240,6 +245,60 @@ pub(super) fn claim(
         ("limitProof", json!(limit_proof)),
         ("allocations", json!([a])),
     ];
+
+    // The note the issuance named has no transfer to account for. A claim on
+    // it that carries the record of one is read in full and refused.
+    let transfer = NoteSettlementOrder {
+        operation_id: id(250),
+        nullifier: id(251),
+        deadline: 30,
+        payment_instruction_digest: id(252),
+        market_statement_digest: id(253),
+        dvp_proof_digest: id(254),
+        spends: vec![NoteSpend {
+            asset_id: settlement.spend.outputs[1].asset_id,
+            ring: settlement.spend.ring.clone(),
+            ring_root: id(255),
+            serial_point: id(249),
+            input_lock_id: [0; 32],
+            proof_digest: id(248),
+            outputs: vec![settlement.spend.outputs[1].clone()],
+        }],
+        consolidated_output: None,
+    };
+    let with_transfer = GuaranteeSettlement {
+        successor_face: Some(SuccessorFace {
+            assignments: vec![NoteAssignment {
+                order: transfer,
+                ownership: ConsumedOwnerProof {
+                    first: id(245),
+                    second: id(246),
+                    response: id(247),
+                },
+            }],
+            announcement: id(244),
+            response: id(243),
+        }),
+        ..settlement.clone()
+    };
+    let refused = apply_fields(
+        state,
+        auth,
+        keys,
+        "defmivm.issueAethelGuaranteeClaim",
+        fields
+            .iter()
+            .map(|(name, value)| match *name {
+                "settlement" => (*name, rpc_value(&with_transfer)),
+                _ => (*name, value.clone()),
+            })
+            .collect(),
+        statement,
+        28,
+    )
+    .unwrap_err();
+    assert_eq!(refused, "unexpected successor proof for the original note");
+
     apply_fields(
         state,
         auth,

@@ -14,7 +14,9 @@
 //! chain to accept recover exactly the 30 the late payment left.
 
 use super::accounts::Accounts;
-use super::claim::{self, ClaimInputs, ClaimSeeds, Installment, PreparedClaim, FIRST_CLAIM};
+use super::claim::{
+    self, ClaimInputs, ClaimSeeds, Holding, Installment, PreparedClaim, FIRST_CLAIM,
+};
 use super::claim_settlement::{
     self, draw_report, ClaimCash, EMPTIED_ESCROW, STALE_SHORTFALL_REFUSAL,
 };
@@ -118,8 +120,7 @@ impl<'a> Parties<'a> {
             verifier: &self.cleared.verifier,
             frost_keys: &self.cleared.frost_keys,
             frost_public: &self.cleared.frost_public,
-            receivable_notes: &self.notes.receivable_note_fixtures,
-            receivable_note_index: backed.note_index,
+            holding: Holding::issued(self.notes, backed.note_index),
             service_terms: &self.streamed.service_terms,
             installment,
             claim: amount,

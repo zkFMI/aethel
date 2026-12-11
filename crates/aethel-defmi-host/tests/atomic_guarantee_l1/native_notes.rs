@@ -3,7 +3,6 @@
 //! submitter; this module only builds cryptographic transaction contents.
 
 pub use crate::support::receivable_note::CsdNoteFixtureSet;
-use crate::support::receivable_note::IssuedHolderNote;
 use crate::wire;
 use aethel_defmi_host::collateral::CashLock;
 use defmi::note_chain::CsdIssuerDefinition;
@@ -188,19 +187,6 @@ where
         statement,
     )?;
     Ok((ring, locked_output, receipt))
-}
-
-/// Return note data needed by the L1 claim proof without exposing a fabricated
-/// output or modifying any ledger state.
-pub fn receivable_material(
-    fixtures: &CsdNoteFixtureSet,
-    index: usize,
-) -> Result<(&IssuedHolderNote, Vec<NoteOutput>), String> {
-    let note = fixtures
-        .notes
-        .get(index)
-        .ok_or("receivable note index is absent")?;
-    Ok((note, fixtures.outputs()))
 }
 
 fn issuance_rpc(issuance: &defmi::note_chain::NoteIssuance) -> Value {

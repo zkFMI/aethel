@@ -16,6 +16,8 @@ pub struct IssuedNotes {
     pub member_locked_output: defmi::note_chain::NoteOutput,
     pub member_lock_receipt: Value,
     pub receivable_note_fixtures: native_notes::CsdNoteFixtureSet,
+    /// The four receivable notes as the CSD issued them, in ring order.
+    pub receivable_ring: Vec<defmi::note_chain::NoteOutput>,
     pub receivable_note_receipts: Vec<Value>,
 }
 
@@ -141,6 +143,7 @@ pub fn issue_notes(
     .unwrap();
     let receivable_note_receipts =
         native_notes::submit_csd_issuances(&receivable_note_fixtures, &mut native_submit).unwrap();
+    let receivable_ring = receivable_note_fixtures.outputs();
     IssuedNotes {
         csd_receipt,
         cash_note_fixtures,
@@ -151,6 +154,7 @@ pub fn issue_notes(
         member_locked_output,
         member_lock_receipt,
         receivable_note_fixtures,
+        receivable_ring,
         receivable_note_receipts,
     }
 }
