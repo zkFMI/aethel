@@ -122,11 +122,51 @@ fn claim_is_limited_by_payments_and_prior_recoveries() {
         )
         .unwrap(),
     };
-    book.allocate_claim(&claim, std::slice::from_ref(&allocation))
-        .unwrap();
+    let unused_limit = commitment(0, 6);
+    let total_limit = commitment(25, 11);
+    let remaining = commitment(0, 7);
+    let limit_proof = prove_claim_limit(
+        statement,
+        event,
+        claim.claim_amount_commitment,
+        total_limit,
+        unused_limit,
+        remaining,
+        ClaimLimitWitness {
+            claim: 25,
+            claim_blinding: Scalar::from(5u64),
+            unused_limit: 0,
+            unused_limit_blinding: Scalar::from(6u64),
+            remaining: 0,
+            remaining_blinding: Scalar::from(7u64),
+        },
+    )
+    .unwrap();
+    assert!(book
+        .allocate_claim(&claim, &[], total_limit, unused_limit, &limit_proof)
+        .is_err());
+    assert_eq!(
+        book.allocate_claim(
+            &claim,
+            std::slice::from_ref(&allocation),
+            total_limit,
+            unused_limit,
+            &limit_proof
+        )
+        .unwrap(),
+        remaining
+    );
     assert_eq!(book.cursors[0].recovered, commitment(30, 7));
     let paid = book.clone();
-    assert!(book.allocate_claim(&claim, &[allocation]).is_err());
+    assert!(book
+        .allocate_claim(
+            &claim,
+            &[allocation],
+            total_limit,
+            unused_limit,
+            &limit_proof
+        )
+        .is_err());
     assert_eq!(book, paid);
 }
 

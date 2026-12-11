@@ -13,7 +13,10 @@ use dekyx_core::{
     IssuerDefinition, IssuerStatus, Qualification, SubjectKind,
 };
 
-use crate::rail::defmi_rail_id;
+use crate::{
+    collateral::{claim_intent, settlement_digest, GuaranteeFunding, GuaranteeSettlement},
+    rail::defmi_rail_id,
+};
 use aethel_provider_sdk::{test_support as provider_fixture, SignedArtifact};
 use aethel_zkpi::{
     deal_quorum, frost,
@@ -35,7 +38,8 @@ use deccp_core::{
 };
 use defmi::{
     facility::{NodeApproval, QuorumApproval, QuorumAuthorizer},
-    note_chain::{ClaimAuthorizationCommitment, NoteClaim, NoteClaimKind, NoteOutput},
+    note_chain::NoteOutput,
+    notes::{NoteLedger, RecoverySlot, Wallet},
     participant::{
         ParticipantKeys, ParticipantRecord, ParticipantRole, ParticipantStatus, PurposeKey,
         RegisterParticipant, RegistryConfiguration,
@@ -48,7 +52,6 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zkfmi_zk::pedersen::Pedersen;
-use zkpi_proofs::opening_envelope::{EncryptedOpeningShare, OpeningEnvelope};
 use zkpi_proofs::threshold_range::{
     deal_bits, joint_prove_range_from_contributions, ThresholdRangeProof,
 };
@@ -59,8 +62,7 @@ use crate::{
         membership_scope_digest, ClearingBookRegistration, GuaranteeFacilityRegistration,
     },
     state::{
-        id_key, AssetRecord, CreditFacilityRecord, CreditHoldRecord, GuarantorRecord,
-        NoteClaimRecord, NoteRecord, NoteSerialRecord, OpeningEnvelopeRecord,
+        id_key, AssetRecord, CreditFacilityRecord, CreditHoldRecord, GuarantorRecord, NoteRecord,
         SettlementVerifierRecord, State,
     },
     transaction::TransactionEnvelope,
@@ -305,31 +307,6 @@ fn apply_receivable_request(
     Ok(())
 }
 
-fn apply_claim_request(
-    state: &mut State,
-    authorizer: &QuorumAuthorizer,
-    signers: &BTreeMap<String, defmi::governance::GovernanceSigner>,
-    request: &GuaranteeClaim,
-    zkpi: &[u8],
-    timestamp: u64,
-) -> Result<(), String> {
-    let before = state.root();
-    let statement = request.statement().map_err(|error| error.to_string())?;
-    let approval = authorizer.approve(statement, before, signers)?;
-    let transaction = TransactionEnvelope::new(
-        "defmivm.issueAethelGuaranteeClaim",
-        json!({
-            "request": rpc_value(request),
-            "zkpi": BASE64.encode(zkpi),
-            "approval": approval_json(&approval),
-            "expectedBeforeRoot": hex::encode(before),
-        }),
-    )?
-    .encode()?;
-    state.apply(&transaction, authorizer, timestamp)?;
-    Ok(())
-}
-
 fn frost_key_packages(
     shares: BTreeMap<frost::Identifier, frost::keys::SecretShare>,
 ) -> BTreeMap<frost::Identifier, frost::keys::KeyPackage> {
@@ -371,6 +348,89 @@ fn frost_sign(
         })
         .collect();
     frost::aggregate(&package, &shares, public).unwrap()
+}
+
+fn fund_guarantee(
+    state: &mut State,
+    authorizer: &QuorumAuthorizer,
+    signers: &BTreeMap<String, defmi::governance::GovernanceSigner>,
+    provider_signer: &SigningKey,
+    recovery_wallet: &Wallet,
+    guarantee_id: [u8; 32],
+    coverage: RistrettoPoint,
+) -> ([u8; 32], RistrettoPoint, RecoverySlot) {
+    let (owner_shares, owner_public) = deal_quorum(3, 2, &mut OsRng).unwrap();
+    let owner_keys = frost_key_packages(owner_shares);
+    let source_handle: [u8; 32] = owner_public
+        .verifying_key()
+        .serialize()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let commitment_key = Pedersen::new(b"qomm:defmi:v1");
+    let source_before = commitment_key.commit(&Scalar::from(200u64), &Scalar::from(100u64));
+    state.accounts.insert(
+        id_key(&source_handle),
+        defmi_avalanche_vm::state::AccountRecord {
+            asset_id: id(20),
+            commitment: source_before.compress().to_bytes(),
+            sequence: 0,
+        },
+    );
+    let recovery_slot = RecoverySlot::new(&recovery_wallet.address, &mut OsRng);
+    let request = GuaranteeFunding {
+        operation_id: id(245),
+        guarantee_id,
+        source_handle,
+        source_sequence: 0,
+        source_before: source_before.compress().to_bytes(),
+        recovery_slot: recovery_slot.clone(),
+    };
+    let statement = request.statement().unwrap();
+    let coverage_blinding = Scalar::from(72u64);
+    let source_proof = crate::onchain_servicing::prove_amount(
+        crate::onchain_servicing::AmountPurpose::FundingBalance { statement },
+        100,
+        Scalar::from(100u64) - coverage_blinding,
+    )
+    .unwrap();
+    let coverage_proof = crate::onchain_servicing::prove_amount(
+        crate::onchain_servicing::AmountPurpose::FundingCoverage { statement },
+        100,
+        coverage_blinding,
+    )
+    .unwrap();
+    let consent = request
+        .owner_message(state.root(), coverage.compress().to_bytes(), id(85))
+        .unwrap();
+    let owner_signature = frost_sign(&owner_keys, &owner_public, &consent)
+        .serialize()
+        .unwrap();
+    let provider = state.aethel.provider(&id(83)).unwrap();
+    let provider_signature = aethel_provider_sdk::sign_provider_statement(
+        &provider_fixture::signer(provider_signer),
+        &provider.artifact_key,
+        &provider.provider_id,
+        &consent,
+    )
+    .unwrap();
+    apply_fields(
+        state,
+        authorizer,
+        signers,
+        "defmivm.issueAethelGuaranteeFunding",
+        vec![
+            ("request", rpc_value(&request)),
+            ("sourceProof", rpc_value(&source_proof)),
+            ("coverageProof", rpc_value(&coverage_proof)),
+            ("ownerSignature", json!(owner_signature)),
+            ("providerSignature", json!(provider_signature)),
+        ],
+        statement,
+        25,
+    )
+    .unwrap();
+    (source_handle, source_before - coverage, recovery_slot)
 }
 
 fn threshold_range(
@@ -485,7 +545,7 @@ pub(super) fn base_state() -> (State, SigningKey) {
 }
 
 #[test]
-fn avalanche_state_executes_guaranteed_receivable_issue_default_and_claim() {
+fn unsecured_legacy_guarantee_claim_is_rejected_without_state_change() {
     guaranteed_receivable_lifecycle(None);
 }
 
@@ -930,7 +990,16 @@ fn guaranteed_receivable_lifecycle(collection: Option<crate::onchain_servicing::
     );
     let relation_proof_digest = eligibility_relation_digest(&eligibility_remaining);
     let payer_handle = RistrettoPoint::mul_base(&Scalar::from(73u64));
-    let owner_handle = RistrettoPoint::mul_base(&Scalar::from(74u64));
+    let recovery_wallet = Wallet::new(&mut OsRng);
+    let owner_handle = recovery_wallet.address.spend;
+    state.accounts.insert(
+        id_key(&owner_handle.compress().to_bytes()),
+        defmi_avalanche_vm::state::AccountRecord {
+            asset_id: id(20),
+            commitment: RistrettoPoint::identity().compress().to_bytes(),
+            sequence: 0,
+        },
+    );
     let partial = PartialInstruction::from_threshold_ranges(
         &commitment_key,
         &Bounds {
@@ -962,34 +1031,54 @@ fn guaranteed_receivable_lifecycle(collection: Option<crate::onchain_servicing::
     );
     let base_instruction = partial.sealed_hybrid(base_signature, pq_base);
 
-    let mut note = NoteOutput {
-        note_id: [0; 32],
-        asset_id: id(22),
-        one_time: RistrettoPoint::mul_base(&Scalar::from(76u64))
-            .compress()
-            .to_bytes(),
-        value_commitment: face_commitment.compress().to_bytes(),
-        ephemeral: RistrettoPoint::mul_base(&Scalar::from(77u64))
-            .compress()
-            .to_bytes(),
-        encrypted_opening: defmi::notes::NoteOpening::Recipient(
-            zkfmi_crypto::test_support::note_envelope(),
-        ),
-        lock_id: [0; 32],
-    };
-    note.note_id = note.derived_id().unwrap();
-    note.validate().unwrap();
-    state.notes.insert(
-        id_key(&note.note_id),
-        NoteRecord {
-            asset_id: note.asset_id,
-            one_time: note.one_time,
-            value_commitment: note.value_commitment,
-            ephemeral: note.ephemeral,
-            encrypted_opening: note.encrypted_opening.clone(),
-            lock_id: note.lock_id,
-        },
-    );
+    let holder_wallet = Wallet::new(&mut OsRng);
+    let decoy_wallet = Wallet::new(&mut OsRng);
+    let mut holder_ledger = NoteLedger::new(commitment_key.clone(), 8);
+    let note = holder_ledger
+        .build_note(
+            &holder_wallet.address,
+            face_value,
+            face_commitment,
+            &face_blinding,
+            &mut OsRng,
+        )
+        .unwrap();
+    let note = NoteOutput::from_note(&note, id(22), [0; 32]).unwrap();
+    holder_ledger.add(note.to_note().unwrap());
+    let decoy_value = 3u64;
+    let decoy_blinding = Scalar::from(79u64);
+    let decoy_note = holder_ledger
+        .build_note(
+            &decoy_wallet.address,
+            decoy_value,
+            commitment_key.commit(&Scalar::from(decoy_value), &decoy_blinding),
+            &decoy_blinding,
+            &mut OsRng,
+        )
+        .unwrap();
+    let decoy = NoteOutput::from_note(&decoy_note, id(22), [0; 32]).unwrap();
+    holder_ledger.add(decoy_note);
+    for output in [&note, &decoy] {
+        output.validate().unwrap();
+        state.notes.insert(
+            id_key(&output.note_id),
+            NoteRecord {
+                asset_id: output.asset_id,
+                one_time: output.one_time,
+                value_commitment: output.value_commitment,
+                ephemeral: output.ephemeral,
+                encrypted_opening: output.encrypted_opening.clone(),
+                lock_id: output.lock_id,
+            },
+        );
+    }
+    let receivable_ring = vec![note.clone(), decoy];
+    let note_opening = holder_ledger
+        .scan(&holder_wallet, &commitment_key)
+        .into_iter()
+        .find(|(_, opening)| opening.value == face_value)
+        .unwrap()
+        .1;
 
     state.credit_facilities.insert(
         id_key(&id(84)),
@@ -1382,6 +1471,18 @@ fn guaranteed_receivable_lifecycle(collection: Option<crate::onchain_servicing::
         25,
     )
     .unwrap();
+    let guarantor_recovery_wallet = Wallet::new(&mut OsRng);
+    let funding_account = collection.as_ref().map(|_| {
+        fund_guarantee(
+            &mut state,
+            &authorizer,
+            &signers,
+            &quote_signer,
+            &guarantor_recovery_wallet,
+            id(87),
+            face_commitment,
+        )
+    });
 
     // DeCCP now holds the reservation for the guarantee: hidden capacity moved
     // by one DeFMI-attested transition, keyed by the guarantee id.
@@ -1620,7 +1721,13 @@ fn guaranteed_receivable_lifecycle(collection: Option<crate::onchain_servicing::
 
     let current_stream = state.aethel.stream(&id(34)).unwrap().state.clone();
     let assessment = collection.as_ref().map(|terms| {
-        super::servicing_claim_tests::assess(&mut state, &authorizer, &signers, terms)
+        super::servicing_claim_tests::assess(
+            &mut state,
+            &authorizer,
+            &signers,
+            terms,
+            &quote_signer,
+        )
     });
     let mut defaulted_stream = current_stream.clone();
     defaulted_stream.event_root = id(101);
@@ -1682,64 +1789,66 @@ fn guaranteed_receivable_lifecycle(collection: Option<crate::onchain_servicing::
     )
     .unwrap();
 
-    let settlement_digest = id(106);
-    let guarantee_hold = state.credit_holds.get_mut(&id_key(&id(85))).unwrap();
-    guarantee_hold.status = "consumed".into();
-    guarantee_hold.settlement_digest = settlement_digest;
-    guarantee_hold.updated_sequence = 2;
-    let opening_envelope = OpeningEnvelope::new(
-        id(107),
-        1,
-        RistrettoPoint::mul_base(&Scalar::from(108u64)),
-        vec![EncryptedOpeningShare {
-            party: 1,
-            recipient_public: zkfmi_crypto::test_support::opening_recipient_public(),
-            sealed: zkfmi_crypto::test_support::threshold_opening_envelope(),
-            blinding_adjustment: Scalar::from(111u64),
-        }],
-    )
-    .unwrap();
-    let mut delivery = NoteClaim {
-        claim_id: [0; 32],
-        asset_id: id(20),
-        value_commitment: face_commitment.compress().to_bytes(),
-        recipient_commitment: owner_handle.compress().to_bytes(),
-        authorization: ClaimAuthorizationCommitment {
-            key_record_commitment: id(115),
-            key_fingerprint: id(116),
+    let claim_value = 40u64;
+    let claim_blinding = Scalar::from(19u64);
+    let claim_commitment = commitment_key.commit(&Scalar::from(claim_value), &claim_blinding);
+    let mut claim = GuaranteeClaim {
+        operation_id: id(118),
+        claim_id: id(117),
+        guarantee_id: id(87),
+        issuance_id: id(54),
+        default_attestation_id: id(103),
+        claim_amount_commitment: claim_commitment.compress().to_bytes(),
+        recovery_recipient_commitment: owner_handle.compress().to_bytes(),
+        evidence: SettlementEvidence {
+            rail_id: defmi_rail_id(),
+            instruction_digest: [0; 32],
+            settlement_digest: [0; 32],
+            proof_digest: Some([0; 32]),
         },
-        source_hold_id: id(85),
-        kind: NoteClaimKind::Delivery,
-        opening_envelope: opening_envelope.clone(),
+        claimed_at: 28,
     };
-    delivery.claim_id = delivery.derived_id().unwrap();
-    delivery.validate().unwrap();
-    state.note_claims.insert(
-        id_key(&delivery.claim_id),
-        NoteClaimRecord {
-            asset_id: delivery.asset_id,
-            value_commitment: delivery.value_commitment,
-            recipient_commitment: delivery.recipient_commitment,
-            authorization: delivery.authorization,
-            source_hold_id: delivery.source_hold_id,
-            kind: delivery.kind.as_str().into(),
-            opening_envelope: OpeningEnvelopeRecord::from_domain(&opening_envelope).unwrap(),
-            status: "active".into(),
-            settlement_digest,
-            materialization: [0; 32],
-        },
-    );
-    state.note_serials.insert(
-        id_key(&id(112)),
-        NoteSerialRecord {
-            deadline: 800,
-            asset_id: id(22),
-            ring_root: id(113),
-            statement: settlement_digest,
-        },
-    );
-
-    let claim_relation_proof_digest = id(114);
+    let intent = claim_intent(&claim).unwrap();
+    let claim_spend = if let Some((_, _, recovery_slot)) = funding_account.as_ref() {
+        defmi_avalanche_vm::application_note::ReceivableSpend::build_recovery(
+            &holder_ledger,
+            note.note_id,
+            &receivable_ring,
+            id(22),
+            [0; 32],
+            [0; 32],
+            &note_opening,
+            &[
+                (guarantor_recovery_wallet.address, claim_value),
+                (holder_wallet.address, face_value - claim_value),
+            ],
+            recovery_slot,
+            claim_blinding,
+            intent,
+            &mut OsRng,
+        )
+        .unwrap()
+    } else {
+        defmi_avalanche_vm::application_note::ReceivableSpend::build(
+            &holder_ledger,
+            note.note_id,
+            &receivable_ring,
+            id(22),
+            [0; 32],
+            [0; 32],
+            &note_opening,
+            &[
+                (recovery_wallet.address, claim_value),
+                (holder_wallet.address, face_value - claim_value),
+            ],
+            intent,
+            &mut OsRng,
+        )
+        .unwrap()
+    };
+    let spend_digest = claim_spend.digest().unwrap();
+    let settlement_digest = settlement_digest(intent, &claim_spend).unwrap();
+    let claim_relation_proof_digest = spend_digest;
     let claim_partial = PartialInstruction::from_threshold_ranges(
         &commitment_key,
         &Bounds {
@@ -1747,20 +1856,20 @@ fn guaranteed_receivable_lifecycle(collection: Option<crate::onchain_servicing::
             price_bits: 8,
             max_horizon: 1_000,
         },
-        face_commitment,
-        face_commitment,
+        claim_commitment,
+        claim_commitment,
         commitment_key.commit(&Scalar::from(3u64), &Scalar::from(115u64)),
         threshold_range(
             &commitment_key,
-            face_value,
-            face_blinding,
+            claim_value,
+            claim_blinding,
             8,
             AMOUNT_RANGE_CONTEXT,
         ),
         threshold_range(
             &commitment_key,
-            face_value,
-            face_blinding,
+            claim_value,
+            claim_blinding,
             8,
             PRICE_RANGE_CONTEXT,
         ),
@@ -1832,40 +1941,51 @@ fn guaranteed_receivable_lifecycle(collection: Option<crate::onchain_servicing::
         eligibility_remaining: None,
         authorization: claim_authorization,
     });
-    let claim = GuaranteeClaim {
-        operation_id: id(118),
-        claim_id: id(117),
-        guarantee_id: id(87),
-        issuance_id: id(54),
-        default_attestation_id: id(103),
-        claim_amount_commitment: face_commitment.compress().to_bytes(),
-        recovery_recipient_commitment: owner_handle.compress().to_bytes(),
-        evidence: SettlementEvidence {
-            rail_id: defmi_rail_id(),
-            instruction_digest: Sha256::digest(&claim_zkpi).into(),
-            settlement_digest,
-            proof_digest: Some(claim_relation_proof_digest),
-        },
-        claimed_at: 28,
+    claim.evidence.instruction_digest = Sha256::digest(&claim_zkpi).into();
+    claim.evidence.settlement_digest = settlement_digest;
+    claim.evidence.proof_digest = Some(spend_digest);
+    let settlement = GuaranteeSettlement {
+        spend: claim_spend,
+        other_covered: vec![],
+        successor_face: None,
     };
     if let Some(a) = &assessment {
-        let before = state.root();
-        assert!(
-            apply_claim_request(&mut state, &authorizer, &signers, &claim, &claim_zkpi, 28)
-                .is_err()
-        );
-        assert_eq!(before, state.root());
         super::servicing_claim_tests::claim(
             &mut state,
             &authorizer,
             &signers,
             &claim,
             &claim_zkpi,
+            &settlement,
             a,
+            claim_blinding,
+            claim_value,
+            face_commitment.compress().to_bytes(),
+            face_value,
             face_blinding,
         );
     } else {
-        apply_claim_request(&mut state, &authorizer, &signers, &claim, &claim_zkpi, 28).unwrap();
+        let before = state.root();
+        assert!(apply_fields(
+            &mut state,
+            &authorizer,
+            &signers,
+            "defmivm.issueAethelGuaranteeClaim",
+            vec![
+                ("request", rpc_value(&claim)),
+                ("zkpi", json!(BASE64.encode(&claim_zkpi))),
+                ("settlement", rpc_value(&settlement)),
+                ("allocations", json!([])),
+                (
+                    "limitProof",
+                    json!({"claimPositiveProof": [], "unusedLimitProof": [], "productProof": []})
+                ),
+            ],
+            claim.statement().unwrap(),
+            28,
+        )
+        .is_err());
+        assert_eq!(before, state.root());
     }
 
     assert!(state.aethel.providers.contains_key(&hex::encode(id(31))));
@@ -1879,12 +1999,19 @@ fn guaranteed_receivable_lifecycle(collection: Option<crate::onchain_servicing::
             .get(&hex::encode(id(87)))
             .unwrap()
             .status,
-        GuaranteeStatus::Claimed
+        if collection.is_some() {
+            GuaranteeStatus::Claimed
+        } else {
+            GuaranteeStatus::Bound
+        }
     );
-    assert!(state
-        .aethel
-        .guarantee_claims
-        .contains_key(&hex::encode(id(117))));
+    assert_eq!(
+        state
+            .aethel
+            .guarantee_claims
+            .contains_key(&hex::encode(id(117))),
+        collection.is_some()
+    );
     assert_eq!(
         state
             .aethel
@@ -1900,23 +2027,107 @@ fn guaranteed_receivable_lifecycle(collection: Option<crate::onchain_servicing::
     // with its release.
     assert_eq!(
         state.transition_count,
-        if collection.is_some() { 22 } else { 19 }
+        if collection.is_some() { 24 } else { 18 }
     );
     state.validate().unwrap();
 
-    // DeCCP consumed the bound hold through the claim's DeFMI settlement, and
-    // what it persisted carries commitments, digests, a subject line, and
-    // sequence numbers: no guarantee amount and no legal entity.
     let clearing = state.deccp.as_ref().unwrap();
     let consumed = clearing.book.confidential_guarantee_hold(&id(87)).unwrap();
-    assert_eq!(consumed.status, GuaranteeHoldStatus::Consumed);
     assert_eq!(consumed.bound_exposure_id, Some(id(54)));
-    assert_eq!(consumed.defmi_settlement_receipt, Some(settlement_digest));
+    if let Some((source_handle, balance_after_lock, recovery_slot)) = funding_account {
+        assert_eq!(consumed.status, GuaranteeHoldStatus::Consumed);
+        assert_eq!(consumed.defmi_settlement_receipt, Some(settlement_digest));
+        let returned = commitment_key.commit(&Scalar::from(60u64), &Scalar::from(53u64));
+        let expected_source = balance_after_lock + returned;
+        assert_eq!(
+            state.accounts[&id_key(&source_handle)].commitment,
+            expected_source.compress().to_bytes()
+        );
+        assert_eq!(state.accounts[&id_key(&source_handle)].sequence, 2);
+        assert_eq!(
+            state.accounts[&id_key(&owner_handle.compress().to_bytes())].commitment,
+            claim_commitment.compress().to_bytes()
+        );
+        assert_eq!(
+            state.accounts[&id_key(&owner_handle.compress().to_bytes())].sequence,
+            1
+        );
+        let cash = &state.collateral[&id_key(&id(87))];
+        let draw = cash.draw.as_ref().unwrap();
+        assert_eq!(draw.paid, claim_commitment.compress().to_bytes());
+        assert_eq!(draw.returned, returned.compress().to_bytes());
+        let recovery_note = &settlement.spend.outputs[0];
+        assert!(cash
+            .verify_recovery_output(recovery_note, claim_commitment.compress().to_bytes())
+            .is_ok());
+        let mut wrong_owner = recovery_note.clone();
+        wrong_owner.one_time[0] ^= 1;
+        assert!(
+            cash.verify_recovery_output(&wrong_owner, claim_commitment.compress().to_bytes())
+                .is_err(),
+            "a note addressed to a different owner must be rejected"
+        );
+        let mut wrong_amount = recovery_note.clone();
+        wrong_amount.value_commitment[0] ^= 1;
+        assert!(
+            cash.verify_recovery_output(&wrong_amount, claim_commitment.compress().to_bytes())
+                .is_err(),
+            "a recovery note with a different amount commitment must be rejected"
+        );
+        assert_eq!(state.credit_holds[&id_key(&id(85))].status, "consumed");
+        assert_eq!(
+            state.credit_facilities[&id_key(&id(84))].available_commitment,
+            returned.compress().to_bytes()
+        );
+        assert_eq!(
+            state.credit_facilities[&id_key(&id(84))].outstanding_commitment,
+            claim_commitment.compress().to_bytes()
+        );
+        let cursor = &state.servicing.books[&id_key(&id(34))].cursors[0];
+        assert_eq!(
+            cursor.paid,
+            commitment_key
+                .commit(&Scalar::from(60u64), &Scalar::from(17u64))
+                .compress()
+                .to_bytes()
+        );
+        assert_eq!(cursor.recovered, claim_commitment.compress().to_bytes());
+        assert!(state
+            .note_serials
+            .values()
+            .any(|serial| { serial.asset_id == id(22) && serial.statement == settlement_digest }));
+        let mut outputs = NoteLedger::new(commitment_key.clone(), 8);
+        for output in &settlement.spend.outputs {
+            outputs.add(output.to_note().unwrap());
+        }
+        let mut holder_values = outputs
+            .scan(&holder_wallet, &commitment_key)
+            .into_iter()
+            .map(|(_, opening)| opening.value)
+            .collect::<Vec<_>>();
+        let mut recovery_values = outputs
+            .scan(&guarantor_recovery_wallet, &commitment_key)
+            .into_iter()
+            .map(|(_, opening)| opening.value)
+            .collect::<Vec<_>>();
+        holder_values.sort_unstable();
+        recovery_values.sort_unstable();
+        assert_eq!(holder_values, vec![60]);
+        assert_eq!(recovery_values, vec![40]);
+        assert_eq!(
+            settlement.spend.outputs[0].one_time, recovery_slot.one_time,
+            "the first 40-unit receivable output must use the provider-designated recovery slot"
+        );
+    } else {
+        assert_eq!(consumed.status, GuaranteeHoldStatus::Bound);
+        assert!(consumed.defmi_settlement_receipt.is_none());
+        assert!(!state.collateral.contains_key(&id_key(&id(87))));
+    }
     let facility = clearing
         .book
         .confidential_guarantee_facility(&id(84))
         .unwrap();
-    assert_eq!(facility.sequence, 4);
+    assert_eq!(facility.sequence, if collection.is_some() { 4 } else { 3 });
     let member = clearing.book.participant(&id(83)).unwrap();
     assert_eq!(
         member.eligibility.subject_line_id,

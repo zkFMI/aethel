@@ -242,7 +242,7 @@ impl ProviderDefinition {
 /// application's (quorum approval and, in the Avalanche VM, equality with the
 /// participant's governance-rotated quote key), exactly as for registration.
 /// Artifacts already recorded under the retired key remain part of the book;
-/// no new artifact is accepted under it from `rotated_at` on.
+/// no new artifact is accepted under it from the consensus acceptance time on.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RotateProviderKey {

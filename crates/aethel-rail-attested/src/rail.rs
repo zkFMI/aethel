@@ -10,8 +10,8 @@ use aethel_core::{
     SettlementRail,
 };
 use aethel_types::{
-    digest, id_key, is_verifying_key, valid_time, valid_window, verify_key_signature, Commitment,
-    Identifier, RailId, ZERO,
+    digest, id_key, is_verifying_key, signed_time_has_arrived, valid_time, valid_window,
+    verify_key_signature, Commitment, Identifier, RailId, ZERO,
 };
 
 const RAIL_ID_DOMAIN: &[u8] = b"AETHEL:RAIL:ATTESTED:v1";
@@ -461,7 +461,7 @@ impl AttestedRail {
         if attestation.rail_id != self.rail_id {
             return Err(RailError::ForeignRail);
         }
-        if attestation.settled_at > now {
+        if !signed_time_has_arrived(attestation.settled_at, now) {
             return Err(RailError::InvalidRecord);
         }
         self.verify_operator(
@@ -697,7 +697,7 @@ impl SettlementRail for AttestedRail {
             || *face_value_commitment != issuance.face_value_commitment
             || *owner_commitment != issuance.owner_commitment
             || *reservation_id != expected_reservation
-            || applied.settled_at > context.now
+            || !signed_time_has_arrived(applied.settled_at, context.now)
         {
             return Err(RailError::Mismatch);
         }
@@ -735,7 +735,7 @@ impl SettlementRail for AttestedRail {
         };
         if *guarantee_id != context.guarantee.guarantee_id
             || *hold_id != context.guarantee.backing.hold_id
-            || applied.settled_at > context.now
+            || !signed_time_has_arrived(applied.settled_at, context.now)
         {
             return Err(RailError::Mismatch);
         }
@@ -770,7 +770,7 @@ impl SettlementRail for AttestedRail {
             || *amount_commitment != context.claim.claim_amount_commitment
             || *amount_commitment != context.guarantee.coverage_commitment
             || *recipient_commitment != context.claim.recovery_recipient_commitment
-            || applied.settled_at > context.now
+            || !signed_time_has_arrived(applied.settled_at, context.now)
         {
             return Err(RailError::Mismatch);
         }

@@ -11,12 +11,12 @@ use crate::{
         evidence_names_rail, ClaimContext, FundingBackingContext, GuaranteeBackingContext,
         IssuanceContext, QualificationPort, ReleaseContext, SettlementRail,
     },
-    ConfidentialArtifact, ConfidentialSubjectBinding, CreditDecision, DefaultAttestation,
-    FundingQuote, GuaranteeClaim, GuaranteeCommitment, GuaranteeRelease, GuaranteeStatus,
-    Identifier, ProviderCapability, ProviderDefinition, ProviderStatus, QualificationRequest,
-    ReceivableIssuance, ReceivableSeries, ReceivableStatus, RegisterProvider, RegisterSeries,
-    RegisterStream, RetiredProviderKey, RotateProviderKey, SetProviderStatus, StreamState,
-    StreamTransition, ZERO,
+    signed_time_has_arrived, ConfidentialArtifact, ConfidentialSubjectBinding, CreditDecision,
+    DefaultAttestation, FundingQuote, GuaranteeClaim, GuaranteeCommitment, GuaranteeRelease,
+    GuaranteeStatus, Identifier, ProviderCapability, ProviderDefinition, ProviderStatus,
+    QualificationRequest, ReceivableIssuance, ReceivableSeries, ReceivableStatus, RegisterProvider,
+    RegisterSeries, RegisterStream, RetiredProviderKey, RotateProviderKey, SetProviderStatus,
+    StreamState, StreamTransition, ZERO,
 };
 
 const BOOK_DOMAIN: &[u8] = b"AETHEL:BOOK:v2";
@@ -143,7 +143,11 @@ impl AethelBook {
         if provider.status == ProviderStatus::Revoked {
             return Err(AethelError::ProviderRevoked);
         }
-        if request.rotated_at != now || now < provider.valid_from || now > provider.valid_until {
+        if !signed_time_has_arrived(request.rotated_at, now)
+            || now < provider.valid_from
+            || now > provider.valid_until
+            || request.next_artifact_key.valid_at(now).is_err()
+        {
             return Err(AethelError::OutsideValidityWindow);
         }
         if provider.sequence != request.expected_sequence {
@@ -198,7 +202,7 @@ impl AethelBook {
         if provider.status == ProviderStatus::Revoked {
             return Err(AethelError::ProviderRevoked);
         }
-        if request.effective_at != now {
+        if !signed_time_has_arrived(request.effective_at, now) {
             return Err(AethelError::OutsideValidityWindow);
         }
         if provider.sequence != request.expected_sequence {
@@ -499,7 +503,9 @@ impl AethelBook {
         let provider =
             self.active_provider(&release.provider_id, ProviderCapability::Guarantor, now)?;
         provider.verify_new_signature(&statement, &release.signature, now)?;
-        if release.released_at != now || !evidence_names_rail(rail, &release.evidence) {
+        if !signed_time_has_arrived(release.released_at, now)
+            || !evidence_names_rail(rail, &release.evidence)
+        {
             return Err(AethelError::InvalidGuaranteeRelease);
         }
         self.ensure_operation_unused(&release.operation_id)?;
@@ -636,7 +642,9 @@ impl AethelBook {
         now: u64,
     ) -> Result<[u8; 32], AethelError> {
         let statement = issuance.statement()?;
-        if issuance.issued_at != now || !evidence_names_rail(rail, &issuance.evidence) {
+        if !signed_time_has_arrived(issuance.issued_at, now)
+            || !evidence_names_rail(rail, &issuance.evidence)
+        {
             return Err(AethelError::InvalidIssuance);
         }
         self.ensure_operation_unused(&issuance.operation_id)?;
@@ -736,7 +744,7 @@ impl AethelBook {
         if stream.state.version != attestation.stream_state_version
             || stream.state.root()? != attestation.stream_state_root
             || stream.state.status != crate::StreamStatus::Defaulted
-            || attestation.observed_at > now
+            || !signed_time_has_arrived(attestation.observed_at, now)
         {
             return Err(AethelError::InvalidDefaultAttestation);
         }
@@ -768,7 +776,7 @@ impl AethelBook {
         now: u64,
     ) -> Result<[u8; 32], AethelError> {
         let statement = claim.statement()?;
-        if claim.claimed_at != now
+        if !signed_time_has_arrived(claim.claimed_at, now)
             || !evidence_names_rail(rail, &claim.evidence)
             || self.guarantee_claims.contains_key(&id_key(&claim.claim_id))
         {
@@ -799,7 +807,7 @@ impl AethelBook {
         if stream.state.status != crate::StreamStatus::Defaulted
             || default.stream_state_version != stream.state.version
             || default.stream_state_root != stream.state.root()?
-            || default.observed_at > now
+            || default.observed_at > claim.claimed_at
         {
             return Err(AethelError::InvalidDefaultAttestation);
         }

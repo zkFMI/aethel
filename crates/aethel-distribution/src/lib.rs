@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use aethel_tokenization::{TokenSeries, TokenSeriesStatus, TransferRestriction};
-use aethel_types::{digest, id_key, valid_time, Commitment, EncodingError, Identifier, ZERO};
+use aethel_types::{
+    digest, id_key, signed_time_has_arrived, valid_time, Commitment, EncodingError, Identifier,
+    ZERO,
+};
 
 const CIRCULATION_REQUEST_DOMAIN: &[u8] = b"AETHEL:CIRCULATION-REQUEST:v1";
 const VENUE_FILL_DOMAIN: &[u8] = b"AETHEL:VENUE-FILL:v1";
@@ -361,7 +364,7 @@ impl DistributionBook {
         {
             return Err(DistributionError::FillMismatch);
         }
-        if fill.filled_at > now || now > request.valid_until {
+        if !signed_time_has_arrived(fill.filled_at, now) || now > request.valid_until {
             return Err(DistributionError::OutsideValidityWindow);
         }
         if admitted

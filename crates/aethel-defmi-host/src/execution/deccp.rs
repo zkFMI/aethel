@@ -613,7 +613,9 @@ impl DeFmiPort for VmDefmiPort<'_> {
         request: &ConfidentialGuaranteeReleaseRequest,
         now: u64,
     ) -> Result<(), String> {
-        if request.receipt.receipt_digest == ZERO || request.receipt.finalized_at > now {
+        if request.receipt.receipt_digest == ZERO
+            || !aethel_types::signed_time_has_arrived(request.receipt.finalized_at, now)
+        {
             return Err("DeFMI release receipt is empty or from the future".into());
         }
         self.hold_transition(
@@ -637,7 +639,9 @@ impl DeFmiPort for VmDefmiPort<'_> {
         request: &ConfidentialGuaranteeClaimRequest,
         now: u64,
     ) -> Result<(), String> {
-        if request.receipt.receipt_digest == ZERO || request.receipt.finalized_at > now {
+        if request.receipt.receipt_digest == ZERO
+            || !aethel_types::signed_time_has_arrived(request.receipt.finalized_at, now)
+        {
             return Err("DeFMI claim receipt is empty or from the future".into());
         }
         self.hold_transition(

@@ -42,8 +42,27 @@ pub fn defmi_rail_id() -> RailId {
 pub enum DefmiWitness {
     /// A verified streaming-receivable zkPI (issuance, claim).
     Instruction(Box<ReceivableInstruction>),
+    /// A cash settlement executed on this same candidate ledger.
+    FundedClaim(FundedClaimWitness),
     /// A release names no zkPI; the released DeFMI hold is the evidence.
     Release,
+}
+
+#[derive(Clone)]
+pub struct FundedClaimWitness {
+    instruction: Box<ReceivableInstruction>,
+    funding: defmi_avalanche_vm::application_cash::FundedHold,
+}
+impl FundedClaimWitness {
+    pub(crate) fn new(
+        instruction: ReceivableInstruction,
+        funding: defmi_avalanche_vm::application_cash::FundedHold,
+    ) -> Self {
+        Self {
+            instruction: Box::new(instruction),
+            funding,
+        }
+    }
 }
 
 /// The DeFMI ledger as a rail. Holds only a reference to the ledger state so
@@ -98,7 +117,9 @@ impl DefmiRail<'_> {
     fn instruction(witness: &DefmiWitness) -> Result<&ReceivableInstruction, String> {
         match witness {
             DefmiWitness::Instruction(instruction) => Ok(instruction),
-            DefmiWitness::Release => Err("this Aethel transition needs a zkPI witness".into()),
+            DefmiWitness::FundedClaim(_) | DefmiWitness::Release => {
+                Err("this Aethel transition needs a zkPI witness".into())
+            }
         }
     }
 }
@@ -346,8 +367,24 @@ impl SettlementRail for DefmiRail<'_> {
         context: &ClaimContext<'_>,
         witness: &DefmiWitness,
     ) -> Result<(), String> {
-        let instruction = Self::instruction(witness)?;
+        let DefmiWitness::FundedClaim(settlement) = witness else {
+            return Err("claim requires the native cash draw from this transaction".into());
+        };
+        let instruction = &settlement.instruction;
         let request = context.claim;
+        let funding = &settlement.funding;
+        funding.validate(self.ledger)?;
+        let draw = funding.draw.as_ref().ok_or("native cash did not move")?;
+        if funding.hold != context.guarantee.backing.hold_id
+            || funding.facility != context.guarantee.backing.facility_id
+            || draw.paid != request.claim_amount_commitment
+            || draw.recipient != request.recovery_recipient_commitment
+            || draw.statement != request.evidence.settlement_digest
+        {
+            return Err(
+                "cash payment differs from the claimed amount, destination or backing".into(),
+            );
+        }
         let guarantee = context.guarantee;
         let issuance = context.issuance;
         let series = context.series;
@@ -372,25 +409,18 @@ impl SettlementRail for DefmiRail<'_> {
         if hold.status != "consumed"
             || hold.settlement_digest != evidence.settlement_digest
             || hold.amount_commitment != guarantee.coverage_commitment
-            || request.claim_amount_commitment != guarantee.coverage_commitment
         {
             return Err(
-                "Aethel full-cover claim is not bound to the consumed DeFMI guarantee hold".into(),
+                "Aethel claim differs from the native hold consumed by this transaction".into(),
             );
         }
-        let has_delivery_entitlement = self.ledger.note_claims.values().any(|claim| {
-            claim.source_hold_id == guarantee.backing.hold_id
-                && claim.asset_id == facility.rail_asset_id
-                && claim.value_commitment == request.claim_amount_commitment
-                && claim.recipient_commitment == request.recovery_recipient_commitment
-                && claim.kind == "delivery"
-                && matches!(claim.status.as_str(), "active" | "materialized")
-                && claim.settlement_digest == evidence.settlement_digest
-        });
-        if !has_delivery_entitlement {
-            return Err(
-                "Aethel claim has no matching DeFMI delivery entitlement for its recipient".into(),
-            );
+        let account = self
+            .ledger
+            .accounts
+            .get(&id_key(&request.recovery_recipient_commitment))
+            .ok_or("missing native recovery account")?;
+        if account.asset_id != facility.rail_asset_id {
+            return Err("native guarantee recovery account uses another asset".into());
         }
         if !self.ledger.note_serials.values().any(|serial| {
             serial.asset_id == series.receivable_asset_id
@@ -413,7 +443,8 @@ impl SettlementRail for DefmiRail<'_> {
             || zk.eligible_commitment != stream.eligible_commitment
             || zk.before_pledged_commitment != stream.pledged_commitment
             || zk.after_pledged_commitment != stream.pledged_commitment
-            || zk.receivable_note_id != issuance.receivable_reference
+            || (!series.policy.allow_secondary_transfer
+                && zk.receivable_note_id != issuance.receivable_reference)
             || zk.settlement_asset_id != stream.settlement_asset_id
             || zk.credit != credit_reference(context.credit)
             || zk.guarantee != guarantee_reference(Some(guarantee))

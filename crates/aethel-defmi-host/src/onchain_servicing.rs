@@ -1,14 +1,19 @@
 //! Consensus repayment terms, collection accounts and confidential shortfall proofs.
 use std::collections::{BTreeMap, BTreeSet};
 
-use aethel_types::{digest, id_key, valid_time, Commitment, Identifier, MAX_UNIX_TIME, ZERO};
+use aethel_types::{
+    digest, id_key, signed_time_has_arrived, valid_time, Commitment, Identifier, MAX_UNIX_TIME,
+    ZERO,
+};
 use curve25519_dalek::ristretto::CompressedRistretto;
 use defmi::facility::SettlementOrder;
 use serde::{Deserialize, Serialize};
 
 use crate::state::State;
 
+mod claim_limit;
 mod proof;
+pub use claim_limit::{prove_claim_limit, verify_claim_limit, ClaimLimitProof, ClaimLimitWitness};
 use proof::{add, subtract};
 pub use proof::{prove_amount, verify_amount, AmountPurpose};
 
@@ -248,14 +253,18 @@ impl CollectionBook {
         &mut self,
         claim: &aethel_core::GuaranteeClaim,
         allocations: &[ClaimAllocation],
-    ) -> Result<(), String> {
+        total_limit_commitment: Commitment,
+        unused_limit_commitment: Commitment,
+        limit_proof: &ClaimLimitProof,
+    ) -> Result<Commitment, String> {
         let assessment = self
             .assessment
             .as_ref()
             .ok_or("missing default assessment")?;
         let event = assessment.event_digest;
         let statement = claim.statement().map_err(|e| e.to_string())?;
-        if allocations.is_empty()
+        if allocations.len() != assessment.missed.len()
+            || allocations.is_empty()
             || allocations
                 .windows(2)
                 .any(|p| p[0].installment >= p[1].installment)
@@ -264,10 +273,14 @@ impl CollectionBook {
         }
         let mut total = ZERO;
         let mut updated = Vec::with_capacity(allocations.len());
-        for entry in allocations {
+        let mut total_remaining = ZERO;
+        for (entry, expected_sequence) in allocations.iter().zip(&assessment.missed) {
             let sequence = entry.installment;
-            if assessment.missed.binary_search(&sequence).is_err() {
-                return Err("claim allocation is outside the proven default".into());
+            if sequence != *expected_sequence {
+                return Err(
+                    "claim allocations must cover every assessed missed installment in order"
+                        .into(),
+                );
             }
             let (row, cursor) = self.row(sequence)?;
             verify_amount(
@@ -290,16 +303,26 @@ impl CollectionBook {
                 remaining,
                 &entry.remainder_proof,
             )?;
+            total_remaining = add(total_remaining, remaining)?;
             total = add(total, entry.amount)?;
             updated.push((position(sequence)?, recovered));
         }
         if total != claim.claim_amount_commitment {
             return Err("installment allocations differ from the settled claim amount".into());
         }
+        verify_claim_limit(
+            statement,
+            event,
+            claim.claim_amount_commitment,
+            total_limit_commitment,
+            unused_limit_commitment,
+            total_remaining,
+            limit_proof,
+        )?;
         for (index, recovered) in updated {
             self.cursors[index].recovered = recovered;
         }
-        Ok(())
+        Ok(total_remaining)
     }
 }
 
@@ -359,7 +382,12 @@ impl OnchainServicing {
     }
 
     pub(crate) fn validate(&self, state: &State) -> Result<(), String> {
-        let mut seen = BTreeSet::new();
+        // Protocol-owned collateral accounts cannot be enrolled as repayment accounts.
+        let mut seen: BTreeSet<_> = state
+            .collateral
+            .values()
+            .map(|cash| cash.escrow())
+            .collect();
         if self.posted_sources.contains(&ZERO) {
             return Err("invalid posted receipt source".into());
         }
@@ -574,8 +602,8 @@ pub(crate) fn apply(state: &mut State, action: ServicingAction, now: u64) -> Res
             evaluated_at,
             shortfalls,
         } => {
-            if evaluated_at > now {
-                return Err("shortfall evaluation is in the future".into());
+            if !signed_time_has_arrived(evaluated_at, now) {
+                return Err("shortfall evaluation time is unset or in the future".into());
             }
             let key = id_key(&stream);
             let book = state

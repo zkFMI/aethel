@@ -47,9 +47,9 @@ pub use aethel_provider_sdk::{
     StreamStatus, StreamTransition,
 };
 pub use aethel_types::{
-    Commitment, FundingBacking, GuaranteeAuthority, GuaranteeBacking, Identifier, Qualification,
-    QualificationRequest, RailId, SettlementEvidence, SubjectBinding, SubjectKind, MAX_UNIX_TIME,
-    ZERO,
+    signed_time_has_arrived, Commitment, FundingBacking, GuaranteeAuthority, GuaranteeBacking,
+    Identifier, Qualification, QualificationRequest, RailId, SettlementEvidence, SubjectBinding,
+    SubjectKind, MAX_UNIX_TIME, ZERO,
 };
 pub use receivable::{
     GuaranteeClaim, ReceivableIssuance, ReceivableSeries, ReceivableStatus, RegisterSeries,

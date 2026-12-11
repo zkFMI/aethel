@@ -11,6 +11,16 @@ use zkfmi_zk::{pedersen::Pedersen, range::RangeCtx};
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub enum AmountPurpose {
+    FundingBalance {
+        statement: Commitment,
+    },
+    FundingCoverage {
+        statement: Commitment,
+    },
+    OtherInstallmentCovered {
+        installment: u64,
+        statement: Commitment,
+    },
     Due {
         terms: Commitment,
         installment: u64,
@@ -33,6 +43,14 @@ pub enum AmountPurpose {
         claim: Commitment,
         event: Commitment,
         installment: u64,
+    },
+    ClaimPositive {
+        statement: Commitment,
+        event: Commitment,
+    },
+    ClaimUnusedLimit {
+        statement: Commitment,
+        event: Commitment,
     },
     Shortfall {
         terms: Commitment,

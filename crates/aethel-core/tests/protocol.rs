@@ -431,7 +431,15 @@ fn unguaranteed_receivable_is_valid_when_series_policy_allows_it() {
 
     let request = issuance(&book, None, None, None);
     let witness = rail.settle(id(98));
-    book.issue_receivable(&rail, request, &witness, 50).unwrap();
+    let before = book.clone();
+    let mut future = request.clone();
+    future.issued_at = 52;
+    assert_eq!(
+        book.issue_receivable(&rail, future, &witness, 51),
+        Err(AethelError::InvalidIssuance)
+    );
+    assert_eq!(book, before);
+    book.issue_receivable(&rail, request, &witness, 51).unwrap();
 
     assert_eq!(book.stream(&id(20)).unwrap().state.version, 2);
     assert_eq!(*rail.verified.borrow(), vec!["issuance"]);
@@ -802,13 +810,19 @@ fn provider_key_rotation_retires_the_old_key_but_keeps_what_it_recorded() {
         book.rotate_provider_key(provider_rotation(2, &next, &next, 70, 1, 46), 46),
         Err(AethelError::StaleSequence)
     );
-    book.rotate_provider_key(provider_rotation(2, &next, &next, 70, 0, 46), 46)
+    let before = book.clone();
+    assert_eq!(
+        book.rotate_provider_key(provider_rotation(2, &next, &next, 70, 0, 47), 46),
+        Err(AethelError::OutsideValidityWindow)
+    );
+    assert_eq!(book, before);
+    book.rotate_provider_key(provider_rotation(2, &next, &next, 70, 0, 46), 47)
         .unwrap();
     let rotated = book.provider(&id(2)).unwrap().clone();
     assert_eq!(rotated.sequence, 1);
     assert_eq!(rotated.public_key, next.verifying_key().to_bytes());
     assert_eq!(rotated.retired_keys.len(), 1);
-    assert_eq!(rotated.retired_keys[0].retired_at, 46);
+    assert_eq!(rotated.retired_keys[0].retired_at, 47);
     assert_eq!(
         rotated.registration_key(),
         assessor.verifying_key().to_bytes()
@@ -866,6 +880,32 @@ fn provider_key_rotation_retires_the_old_key_but_keeps_what_it_recorded() {
         serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
     assert_eq!(reloaded, book);
     reloaded.validate().unwrap();
+}
+
+#[test]
+fn provider_status_uses_signed_lower_bound_and_consensus_sequence() {
+    let assessor = signer(102);
+    let mut book = AethelBook::default();
+    register_provider(
+        &mut book,
+        10,
+        provider(2, &assessor, &[ProviderCapability::CreditAssessor], None),
+    );
+    let before = book.clone();
+    assert_eq!(
+        book.set_provider_status(provider_status(2, ProviderStatus::Suspended, 75, 0, 12), 11),
+        Err(AethelError::OutsideValidityWindow)
+    );
+    assert_eq!(book, before);
+    let request = provider_status(2, ProviderStatus::Suspended, 75, 0, 10);
+    book.set_provider_status(request.clone(), 11).unwrap();
+    assert_eq!(
+        book.provider(&id(2)).unwrap().status,
+        ProviderStatus::Suspended
+    );
+    let accepted = book.clone();
+    assert!(book.set_provider_status(request, 12).is_err());
+    assert_eq!(book, accepted);
 }
 
 #[test]
@@ -932,7 +972,13 @@ fn guarantor_can_release_only_its_own_unbound_guarantee() {
         Err(AethelError::Rail(_))
     ));
     assert_eq!(book, before);
-    book.release_guarantee(&rail, release_by(&guarantor, 3, 61, 85, 47), &released, 47)
+    let before = book.clone();
+    assert_eq!(
+        book.release_guarantee(&rail, release_by(&guarantor, 3, 61, 85, 48), &released, 47),
+        Err(AethelError::InvalidGuaranteeRelease)
+    );
+    assert_eq!(book, before);
+    book.release_guarantee(&rail, release_by(&guarantor, 3, 61, 85, 47), &released, 48)
         .unwrap();
     assert_eq!(
         book.guarantees.get(&hex::encode(id(61))).unwrap().status,

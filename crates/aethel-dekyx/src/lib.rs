@@ -30,7 +30,9 @@ use thiserror::Error;
 
 use aethel_core::QualificationPort;
 use aethel_provider_sdk::{ProviderCapability, ProviderError, ProviderRegistry};
-use aethel_types::{Qualification, QualificationRequest, SubjectBinding, SubjectKind, ZERO};
+use aethel_types::{
+    signed_time_has_arrived, Qualification, QualificationRequest, SubjectBinding, SubjectKind, ZERO,
+};
 
 /// Why the port or the directory refused an operation.
 #[derive(Clone, Debug, Eq, Error, PartialEq)]
@@ -237,7 +239,7 @@ impl DeKyxQualification {
     ) -> Result<[u8; 32], DeKyxPortError> {
         let statement = request.statement()?;
         self.ensure_unused(&request.operation_id)?;
-        if request.status_list.effective_at > now {
+        if !signed_time_has_arrived(request.status_list.effective_at, now) {
             return Err(DeKyxPortError::OutsideValidityWindow);
         }
         self.directory.publish_status_list(request.status_list)?;

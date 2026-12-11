@@ -25,7 +25,8 @@ use thiserror::Error;
 
 use aethel_core::{LossLayer, ReceivableIssuance, ReceivableSeries};
 use aethel_types::{
-    digest, id_key, valid_time, valid_window, Commitment, EncodingError, Identifier, ZERO,
+    digest, id_key, signed_time_has_arrived, valid_time, valid_window, Commitment, EncodingError,
+    Identifier, ZERO,
 };
 
 const TOKEN_SERIES_DOMAIN: &[u8] = b"AETHEL:TOKEN-SERIES:v1";
@@ -552,7 +553,7 @@ impl TokenizationBook {
     ) -> Result<Commitment, TokenizationError> {
         let statement = authorization.statement()?;
         authorization.bound_to(issuance)?;
-        if authorization.authorized_at != now {
+        if !signed_time_has_arrived(authorization.authorized_at, now) {
             return Err(TokenizationError::OutsideValidityWindow);
         }
         let series = self.token_series(&authorization.token_series_id)?;
@@ -1145,6 +1146,34 @@ mod tests {
         book.authorize_issuance(authorization(units), &issuance(), 50)
             .unwrap();
         book
+    }
+
+    #[test]
+    fn issuance_authorization_uses_consensus_time_without_expiring_during_transport() {
+        let mut book = TokenizationBook::default();
+        book.register_token_series(
+            RegisterTokenSeries {
+                operation_id: id(61),
+                token_series: token_series(TransferRestriction::Unrestricted, Vec::new()),
+            },
+            &series(true),
+            40,
+        )
+        .unwrap();
+        let before = book.clone();
+        let mut future = authorization(100);
+        future.authorized_at = 52;
+        assert_eq!(
+            book.authorize_issuance(future, &issuance(), 51),
+            Err(TokenizationError::OutsideValidityWindow)
+        );
+        assert_eq!(book, before);
+        let request = authorization(100);
+        book.authorize_issuance(request.clone(), &issuance(), 51)
+            .unwrap();
+        let accepted = book.clone();
+        assert!(book.authorize_issuance(request, &issuance(), 52).is_err());
+        assert_eq!(book, accepted);
     }
 
     fn mint(intent: u8, units: u64) -> MintRequest {

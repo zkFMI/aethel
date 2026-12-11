@@ -26,7 +26,8 @@ use aethel_provider_sdk::{
     DefaultAttestation, ProviderCapability, ProviderError, ProviderRegistry, SignedArtifact,
 };
 use aethel_types::{
-    digest, id_key, valid_time, Commitment, EncodingError, Identifier, MAX_UNIX_TIME, ZERO,
+    digest, id_key, signed_time_has_arrived, valid_time, Commitment, EncodingError, Identifier,
+    MAX_UNIX_TIME, ZERO,
 };
 
 const PAYMENT_EVIDENCE_DOMAIN: &[u8] = b"AETHEL:PAYMENT-EVIDENCE:v1";
@@ -264,7 +265,9 @@ impl ServicingBook {
             return Err(ServicingError::NotAnObserver);
         }
         provider.verify_new_signature(&statement, &evidence.signature, now)?;
-        if evidence.stream_id != self.terms.stream_id || evidence.observed_at > now {
+        if evidence.stream_id != self.terms.stream_id
+            || !signed_time_has_arrived(evidence.observed_at, now)
+        {
             return Err(ServicingError::InvalidEvidence);
         }
         self.terms
@@ -470,7 +473,7 @@ impl ServicingBook {
             || attestation.event_digest != evidence.event_digest
             || attestation.reason_digest != evidence.reason_digest
             || attestation.observed_at < evidence.evaluated_at
-            || attestation.observed_at > now
+            || !signed_time_has_arrived(attestation.observed_at, now)
         {
             return Err(ServicingError::UnsupportedDefault);
         }

@@ -54,6 +54,17 @@ pub fn valid_time(at: u64) -> bool {
     at > 0 && at <= MAX_UNIX_TIME
 }
 
+/// The one rule for a time someone signed: it is set, consensus time is set,
+/// and consensus time has reached it. On a command the signed time is the
+/// earliest permitted execution; on an attestation, receipt or evaluation it
+/// is when the signer observed what it reports, which consensus does not take
+/// from its own future. The effect is ordered by consensus time either way,
+/// after the owner checks the current validity window, state version and
+/// one-use operation identifier.
+pub fn signed_time_has_arrived(signed_at: u64, consensus_now: u64) -> bool {
+    valid_time(signed_at) && valid_time(consensus_now) && signed_at <= consensus_now
+}
+
 /// A validity window with a set start no later than its end.
 pub fn valid_window(valid_from: u64, valid_until: u64) -> bool {
     valid_from > 0 && valid_from <= valid_until && valid_until <= MAX_UNIX_TIME
@@ -140,6 +151,24 @@ mod tests {
         assert!(!valid_window(1, MAX_UNIX_TIME + 1));
         assert!(valid_time(MAX_UNIX_TIME));
         assert!(!valid_time(0));
+    }
+
+    #[test]
+    fn a_signed_time_arrives_only_when_set_and_reached_by_a_valid_consensus_time() {
+        assert!(signed_time_has_arrived(1, 1));
+        assert!(signed_time_has_arrived(1, MAX_UNIX_TIME));
+        assert!(signed_time_has_arrived(MAX_UNIX_TIME, MAX_UNIX_TIME));
+        // Unset.
+        assert!(!signed_time_has_arrived(0, 0));
+        assert!(!signed_time_has_arrived(0, 1));
+        // Signed for a time consensus has not reached.
+        assert!(!signed_time_has_arrived(2, 1));
+        // A consensus time outside the representable range.
+        assert!(!signed_time_has_arrived(1, MAX_UNIX_TIME + 1));
+        assert!(!signed_time_has_arrived(
+            MAX_UNIX_TIME + 1,
+            MAX_UNIX_TIME + 1
+        ));
     }
 
     #[test]

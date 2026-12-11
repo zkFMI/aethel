@@ -219,6 +219,8 @@ pub struct GuaranteeClaim {
     pub claim_amount_commitment: Commitment,
     pub recovery_recipient_commitment: Commitment,
     pub evidence: SettlementEvidence,
+    /// Request time. Consensus also checks the actual acceptance time against
+    /// the live guarantee and the signed settlement instruction deadline.
     pub claimed_at: u64,
 }
 

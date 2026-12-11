@@ -4,6 +4,7 @@ pub(crate) use defmi_avalanche_vm::application::{authorize, require_keys};
 use serde_json::{Map, Value};
 
 mod aethel;
+mod collateral;
 mod deccp;
 
 pub(crate) fn execute(
@@ -58,6 +59,13 @@ pub(crate) fn execute(
         "defmivm.issueAethelDefault" => {
             aethel::record_default(state, params, authorizer, timestamp)
         }
+        "defmivm.issueAethelGuaranteeFunding" => {
+            collateral::fund(state, params, authorizer, timestamp)
+        }
+        "defmivm.issueAethelGuaranteeRefund" => {
+            collateral::refund(state, params, authorizer, timestamp)
+        }
+        "defmivm.issueDeccpCashLock" => collateral::lock_cash(state, params, authorizer, timestamp),
         "defmivm.issueAethelGuaranteeClaim" => {
             aethel::claim_guarantee(state, params, authorizer, timestamp)
         }

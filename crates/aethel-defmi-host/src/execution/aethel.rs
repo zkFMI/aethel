@@ -263,17 +263,56 @@ pub(super) fn release_guarantee(
         .get(&id_key(&request.guarantee_id))
         .ok_or_else(|| "Aethel release names an unknown guarantee".to_string())?
         .clone();
+    let book = release_deccp_backing(
+        state,
+        &guarantee,
+        request.operation_id,
+        request.evidence.settlement_digest,
+        request.evidence.proof_digest.unwrap_or(ZERO),
+        timestamp,
+    )?;
+    let (ledger, aethel, deccp, _) = state.split();
+    aethel
+        .release_guarantee(
+            &DefmiRail { ledger },
+            request.clone(),
+            &DefmiWitness::Release,
+            timestamp,
+        )
+        .map_err(|error| error.to_string())?;
+    *deccp = Some(ClearingState { book });
+    record_global_operation(state, request.operation_id, statement);
+    Ok(statement)
+}
+
+pub(super) fn release_deccp_backing(
+    state: &State,
+    guarantee: &GuaranteeCommitment,
+    operation_id: [u8; 32],
+    settlement_digest: [u8; 32],
+    proof_digest: [u8; 32],
+    timestamp: u64,
+) -> Result<ClearingBook, String> {
     let hold = state
         .credit_holds
         .get(&id_key(&guarantee.backing.hold_id))
         .ok_or_else(|| "Aethel release guarantee hold is absent".to_string())?;
     let mut book = clearing_book(state)?.clone();
-    let binding = deccp_binding(&book, &guarantee)?;
+    let binding = deccp_binding(&book, guarantee)?;
+    if book
+        .confidential_guarantee_hold(&guarantee.guarantee_id)
+        .is_some_and(|hold| {
+            hold.status == deccp_core::GuaranteeHoldStatus::Released
+                && hold.defmi_settlement_receipt == Some(settlement_digest)
+        })
+    {
+        return Ok(book);
+    }
     let facility = book
         .confidential_guarantee_facility(&binding.deccp_facility_id)
         .ok_or_else(|| "DeCCP facility for the guarantee is absent".to_string())?;
     let mut release = AethelGuaranteeRelease {
-        operation_id: request.operation_id,
+        operation_id,
         deccp_expected_sequence: facility.sequence,
         deccp_expected_state_digest: facility.latest_facility_state_digest,
         deccp_after_state_digest: next_facility_state(
@@ -283,9 +322,9 @@ pub(super) fn release_guarantee(
             guarantee.coverage_commitment,
             hold.updated_sequence,
         ),
-        transition_proof_digest: request.evidence.proof_digest.unwrap_or(ZERO),
+        transition_proof_digest: proof_digest,
         receipt: DefmiSettlementReceipt {
-            receipt_digest: request.evidence.settlement_digest,
+            receipt_digest: settlement_digest,
             context_digest: ZERO,
             finalized_at: timestamp,
         },
@@ -299,18 +338,7 @@ pub(super) fn release_guarantee(
         timestamp,
     )
     .map_err(|error| format!("DeCCP refused the guarantee release: {error}"))?;
-    let (ledger, aethel, deccp, _) = state.split();
-    aethel
-        .release_guarantee(
-            &DefmiRail { ledger },
-            request.clone(),
-            &DefmiWitness::Release,
-            timestamp,
-        )
-        .map_err(|error| error.to_string())?;
-    *deccp = Some(ClearingState { book });
-    record_global_operation(state, request.operation_id, statement);
-    Ok(statement)
+    Ok(book)
 }
 
 /// Moves an Aethel provider to its next artifact key. The next key must be
@@ -471,6 +499,25 @@ pub(super) fn issue_receivable(
                 .guarantees
                 .get(&id_key(&guarantee_id))
                 .ok_or_else(|| "Aethel issuance names an unknown guarantee".to_string())?;
+            let series = state
+                .aethel
+                .series
+                .get(&id_key(&request.series_id))
+                .ok_or("unknown receivable series")?;
+            if state.servicing.required
+                || state
+                    .servicing
+                    .books
+                    .contains_key(&id_key(&series.stream_id))
+            {
+                let funded = state
+                    .collateral
+                    .get(&id_key(&guarantee_id))
+                    .ok_or("guaranteed issuance requires its native cash backing")?;
+                if funded.draw.is_some() {
+                    return Err("guarantee backing was already used".into());
+                }
+            }
             let mut book = clearing_book(state)?.clone();
             let binding = deccp_binding(&book, guarantee)?;
             AethelDeCcpAdapter::bind_issuance(
@@ -559,49 +606,43 @@ pub(super) fn claim_guarantee(
         .ok_or("claim references an unknown default attestation")?;
     require_current_shortfall(state, attestation)?;
     let stream = id_key(&attestation.stream_id);
-    let allocations = if state.servicing.books.contains_key(&stream) {
-        require_keys(
-            params,
-            &[
-                "request",
-                "zkpi",
-                "allocations",
-                "approval",
-                "expectedBeforeRoot",
-            ],
-        )?;
-        Some(domain_field::<
-            Vec<crate::onchain_servicing::ClaimAllocation>,
-        >(params, "allocations")?)
-    } else {
-        require_keys(
-            params,
-            &["request", "zkpi", "approval", "expectedBeforeRoot"],
-        )?;
-        None
-    };
+    require_keys(
+        params,
+        &[
+            "request",
+            "zkpi",
+            "allocations",
+            "limitProof",
+            "settlement",
+            "approval",
+            "expectedBeforeRoot",
+        ],
+    )?;
     let statement = request.statement().map_err(|error| error.to_string())?;
     authorize(state, params, statement, authorizer)?;
     ensure_global_operation_unused(state, request.operation_id)?;
-    if let Some(allocations) = allocations {
-        state
-            .servicing
-            .books
-            .get_mut(&stream)
-            .ok_or("collection book is absent")?
-            .allocate_claim(&request, &allocations)?;
-    }
     let raw = base64_field(params, "zkpi")?;
     let instruction = DefmiRail { ledger: state }.verify_instruction(&raw, timestamp)?;
+    super::collateral::settle(
+        state,
+        &request,
+        &stream,
+        instruction.context.receivable_note_id,
+        params,
+        timestamp,
+    )?;
     let book = consume_deccp_guarantee(state, &request, timestamp)?;
+    let funding = state
+        .collateral
+        .get(&id_key(&request.guarantee_id))
+        .ok_or("missing settled native cash")?;
+    let witness = DefmiWitness::FundedClaim(crate::rail::FundedClaimWitness::new(
+        instruction,
+        funding.cash.clone(),
+    ));
     let (ledger, aethel, deccp, _) = state.split();
     aethel
-        .claim_guarantee(
-            &DefmiRail { ledger },
-            request.clone(),
-            &DefmiWitness::Instruction(Box::new(instruction)),
-            timestamp,
-        )
+        .claim_guarantee(&DefmiRail { ledger }, request.clone(), &witness, timestamp)
         .map_err(|error| error.to_string())?;
     *deccp = Some(ClearingState { book });
     record_global_operation(state, request.operation_id, statement);
@@ -1003,7 +1044,7 @@ pub(super) fn domain_field<T: DeserializeOwned>(
         .get(name)
         .cloned()
         .ok_or_else(|| format!("missing {name}"))?;
-    normalize_hex(&mut value, None)?;
+    normalize_hex(&mut value, Some(name))?;
     serde_json::from_value(value).map_err(|error| format!("invalid {name}: {error}"))
 }
 
