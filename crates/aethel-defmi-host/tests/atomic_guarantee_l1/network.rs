@@ -4,6 +4,7 @@ use defmi::facility::QuorumAuthorizer;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -41,10 +42,27 @@ impl Network {
     }
 }
 
-pub fn connect() -> Network {
+/// Connect to the chain in `RUN_DIR` and claim it for `scenario`. Every
+/// scenario registers the same participants, assets and accounts from genesis,
+/// so a chain carries one of them: a second scenario on the same chain, or two
+/// started together by an unfiltered `cargo test`, stops here.
+pub fn connect(scenario: &str) -> Network {
     let run_dir = run_dir();
     let evidence_dir = evidence_dir();
     fs::create_dir_all(&evidence_dir).unwrap();
+    let claim = run_dir.join("acceptance-scenario");
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&claim)
+    {
+        Ok(mut file) => file.write_all(scenario.as_bytes()).unwrap(),
+        Err(error) => panic!(
+            "{} is already claimed by scenario {:?} ({error}); start a fresh network and run one scenario by name",
+            run_dir.display(),
+            fs::read_to_string(&claim).unwrap_or_default()
+        ),
+    }
     let config: Value =
         serde_json::from_slice(&fs::read(run_dir.join("clients.json")).unwrap()).unwrap();
     let chain = config["id"].as_str().unwrap();

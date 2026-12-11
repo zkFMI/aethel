@@ -1,5 +1,6 @@
 //! Helpers shared by every phase: environment, RPC, quorum submission, wire
-//! encoding and the FROST / threshold-range signing fixtures.
+//! encoding, committed amounts and the FROST / threshold-range signing
+//! fixtures.
 
 use aethel_zkpi::frost;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -13,7 +14,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zkfmi_zk::pedersen::Pedersen;
 use zkpi_proofs::threshold_range::{
     deal_bits, joint_prove_range_from_contributions, ThresholdRangeProof,
@@ -46,6 +47,88 @@ pub fn rpc(client: &AvalancheRpcClient, method: &str, params: Value) -> Value {
         .call(method, params)
         .unwrap_or_else(|error| panic!("{method}: {error}"))
 }
+/// The state root a validator currently answers, as the bytes a quorum
+/// approval and an owner's consent are signed over.
+pub fn state_root(client: &AvalancheRpcClient) -> [u8; 32] {
+    hex::decode(
+        rpc(client, "defmivm.stateRoot", json!({}))["stateRoot"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap()
+    .try_into()
+    .unwrap()
+}
+
+/// An amount the harness holds the opening of. The chain sees only its
+/// commitment; sums and differences of openings open the sums and differences
+/// of those commitments, which is how the harness predicts a balance.
+#[derive(Clone, Copy, Debug)]
+pub struct Opened {
+    pub value: u64,
+    pub blinding: Scalar,
+}
+
+impl Opened {
+    /// Nothing, as the ledger writes it: the identity point.
+    pub const ZERO: Self = Self {
+        value: 0,
+        blinding: Scalar::ZERO,
+    };
+    pub fn new(value: u64, blinding: u64) -> Self {
+        Self {
+            value,
+            blinding: Scalar::from(blinding),
+        }
+    }
+    pub fn commitment(&self) -> [u8; 32] {
+        Pedersen::new(b"qomm:defmi:v1")
+            .commit(&Scalar::from(self.value), &self.blinding)
+            .compress()
+            .to_bytes()
+    }
+    pub fn plus(self, other: Self) -> Self {
+        Self {
+            value: self.value + other.value,
+            blinding: self.blinding + other.blinding,
+        }
+    }
+    /// Panics when `other` exceeds `self`: no amount on this ledger is
+    /// negative, so a scenario that asks for one is written wrongly.
+    pub fn minus(self, other: Self) -> Self {
+        Self {
+            value: self
+                .value
+                .checked_sub(other.value)
+                .expect("an opened amount cannot go below zero"),
+            blinding: self.blinding - other.blinding,
+        }
+    }
+}
+
+/// A cash account as a scenario expects the chain to hold it: how many times
+/// it has moved, and what it opens to.
+#[derive(Clone, Copy, Debug)]
+pub struct Balance {
+    pub sequence: u64,
+    pub funds: Opened,
+}
+
+impl Balance {
+    pub fn credited(self, amount: Opened) -> Self {
+        Self {
+            sequence: self.sequence + 1,
+            funds: self.funds.plus(amount),
+        }
+    }
+    pub fn debited(self, amount: Opened) -> Self {
+        Self {
+            sequence: self.sequence + 1,
+            funds: self.funds.minus(amount),
+        }
+    }
+}
+
 pub fn hexify(value: &mut Value) {
     match value {
         Value::Array(items)
@@ -96,7 +179,7 @@ pub fn approval_json(value: &defmi::facility::QuorumApproval) -> Value {
     })
 }
 pub fn wait_accepted(client: &AvalancheRpcClient, issued: &Value, method: &str) -> Value {
-    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + Duration::from_secs(90);
     loop {
         let status = rpc(
             client,
@@ -112,21 +195,34 @@ pub fn wait_accepted(client: &AvalancheRpcClient, issued: &Value, method: &str) 
             status["status"], "rejected",
             "transaction rejected by {method}: {status}"
         );
-        assert!(
-            std::time::Instant::now() < deadline,
-            "transaction timeout: {status}"
-        );
+        assert!(Instant::now() < deadline, "transaction timeout: {status}");
         std::thread::sleep(Duration::from_millis(200));
     }
 }
-/// Wait until every validator has refused the transaction and return each
-/// refusal. A validator drops a transaction it cannot apply when it next
-/// builds a block, so a refusal is that validator's own record and no block
-/// carries it; the caller compares state roots for the consensus fact.
-pub fn wait_refused(peers: &[AvalancheRpcClient], issued: &Value, method: &str) -> Vec<Value> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+/// How long every validator is given to refuse a transaction.
+///
+/// A validator drops a transaction it cannot apply when it is asked to build
+/// a block, and avalanchego asks it only in a proposer slot of its own: one
+/// validator is drawn at random for each five-second slot after the parent
+/// block. With five validators of equal weight, the chance that one of them
+/// gets no slot in the t seconds after an offer is at most 5 x 0.8^(t/5): 2%
+/// at two minutes, less than one in a billion at ten.
+const REFUSAL_WAIT: Duration = Duration::from_secs(600);
+
+/// Wait until every validator has refused the transaction offered at
+/// `offered_at`, and return each refusal with `refusedAfterMs`, the time
+/// after the offer at which that validator was first seen to refuse. A
+/// refusal is the validator's own record and no block carries it; the caller
+/// compares state roots for the consensus fact.
+pub fn wait_refused(
+    peers: &[AvalancheRpcClient],
+    issued: &Value,
+    offered_at: Instant,
+    method: &str,
+) -> Vec<Value> {
+    let mut refused_after = vec![None; peers.len()];
     loop {
-        let statuses = peers
+        let mut statuses = peers
             .iter()
             .map(|peer| rpc(peer, "defmivm.txStatus", json!({"txID": issued["txID"]})))
             .collect::<Vec<_>>();
@@ -134,15 +230,76 @@ pub fn wait_refused(peers: &[AvalancheRpcClient], issued: &Value, method: &str) 
             statuses.iter().all(|status| status["status"] != "accepted"),
             "{method} was accepted: {statuses:?}"
         );
+        let elapsed = offered_at.elapsed();
+        for (status, after) in statuses.iter_mut().zip(&mut refused_after) {
+            if status["status"] == "rejected" {
+                let after: &mut Duration = after.get_or_insert(elapsed);
+                status["refusedAfterMs"] = json!(after.as_millis() as u64);
+            }
+        }
         if statuses.iter().all(|status| status["status"] == "rejected") {
             return statuses;
         }
         assert!(
-            std::time::Instant::now() < deadline,
+            elapsed < REFUSAL_WAIT,
             "{method} was not refused by every validator: {statuses:?}"
         );
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+/// The state root every validator answers. A block reaches the validators
+/// moments apart, so they are asked until they agree; validators that still
+/// differ after thirty seconds have diverged, and the run stops.
+pub fn settled_root(peers: &[AvalancheRpcClient], when: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let roots = peers
+            .iter()
+            .map(|peer| rpc(peer, "defmivm.stateRoot", json!({}))["stateRoot"].clone())
+            .collect::<Vec<_>>();
+        if roots.windows(2).all(|pair| pair[0] == pair[1]) {
+            return roots[0].clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "validators disagree on the state root {when}: {roots:?}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+/// Offer a transaction the ledger must not apply and require what follows:
+/// every validator refuses it for `reason`, and no validator's state root
+/// moves. `offer` hands the transaction to one validator and returns what the
+/// validator answered, which names the transaction. The result records when
+/// the offer was made (`offeredAtMs`, Unix time) and how long each validator
+/// took to refuse.
+pub fn require_refusal(
+    peers: &[AvalancheRpcClient],
+    offer: impl FnOnce() -> Value,
+    reason: &str,
+    what: &str,
+) -> Value {
+    let before = settled_root(peers, &format!("before {what}"));
+    let offered_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let offered_at = Instant::now();
+    let offered = offer();
+    let refusals = wait_refused(peers, &offered, offered_at, what);
+    for refusal in &refusals {
+        assert_eq!(
+            refusal["reason"], reason,
+            "{what} must be refused for that reason: {refusal}"
+        );
+    }
+    assert_eq!(
+        before,
+        settled_root(peers, &format!("after {what}")),
+        "{what} was refused, so it must not change the ledger"
+    );
+    json!({"txID":offered["txID"],"reason":reason,"offeredAtMs":offered_at_ms,
+        "refusedBy":refusals,"stateRoot":before})
 }
 pub fn submit(
     client: &AvalancheRpcClient,
@@ -175,14 +332,7 @@ pub fn issue(
     statement: [u8; 32],
     application: bool,
 ) -> Value {
-    let before: [u8; 32] = hex::decode(
-        rpc(client, "defmivm.stateRoot", json!({}))["stateRoot"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap()
-    .try_into()
-    .unwrap();
+    let before = state_root(client);
     let quorum = authorizer
         .approve(
             statement,

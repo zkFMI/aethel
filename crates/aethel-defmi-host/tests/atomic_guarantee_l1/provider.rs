@@ -1,14 +1,13 @@
 use super::accounts::Accounts;
 use super::network::Network;
 use super::registry::Registered;
-use super::{id, now, submit, wire};
+use super::{id, now, submit, wire, Opened};
 use aethel_core::GuaranteeAuthority;
 use aethel_defmi_host::onchain_servicing::{CollectionTerms, Installment};
 use aethel_provider_sdk::{
     sign_artifact, test_support as provider_fixture, ProviderCapability, ProviderDefinition,
     ProviderStatus, RegisterProvider, RegisterStream, StreamState, StreamStatus,
 };
-use curve25519_dalek::scalar::Scalar;
 use defmi::facility::{GuarantorDefinition, GuarantorKind};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -20,9 +19,10 @@ pub struct StreamRegistered {
     pub artifact_key: aethel_provider_sdk::ArtifactKey,
     pub provider_receipt: Value,
     pub stream_id: [u8; 32],
-    pub due_blinding: Scalar,
-    pub paid_blinding: Scalar,
-    pub paid_commitment: [u8; 32],
+    /// What the contract's one installment is due for.
+    pub due: Opened,
+    /// The payment the borrower makes before the due date.
+    pub first_receipt: Opened,
     pub service_terms: CollectionTerms,
     pub stream_receipt: Value,
 }
@@ -48,7 +48,6 @@ pub fn register_stream(
         ..
     } = *registered;
     let Accounts {
-        ref pedersen,
         ref collection_account,
         ..
     } = *accounts;
@@ -112,16 +111,10 @@ pub fn register_stream(
     );
 
     let stream_id = id(0x4f);
-    let due_blinding = Scalar::from(50u64);
-    let paid_blinding = Scalar::from(51u64);
-    let due_commitment = pedersen
-        .commit(&Scalar::from(100u64), &due_blinding)
-        .compress()
-        .to_bytes();
-    let paid_commitment = pedersen
-        .commit(&Scalar::from(60u64), &paid_blinding)
-        .compress()
-        .to_bytes();
+    let due = Opened::new(100, 50);
+    let first_receipt = Opened::new(60, 51);
+    let due_commitment = due.commitment();
+    let paid_commitment = first_receipt.commitment();
     let service_terms = CollectionTerms {
         stream_id,
         commercial_terms_digest: id(0x50),
@@ -182,9 +175,8 @@ pub fn register_stream(
         artifact_key,
         provider_receipt,
         stream_id,
-        due_blinding,
-        paid_blinding,
-        paid_commitment,
+        due,
+        first_receipt,
         service_terms,
         stream_receipt,
     }

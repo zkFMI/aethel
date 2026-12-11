@@ -1,31 +1,60 @@
-use super::accounts::Accounts;
 use super::network::Network;
 use super::provider::StreamRegistered;
 use super::registry::Registered;
-use super::{id, submit, wire};
+use super::{id, submit, wire, Opened};
 use aethel_core::{ReceivableSeries, ReceivableStatus, RegisterSeries, SeriesPolicy};
-use curve25519_dalek::scalar::Scalar;
 use defmi::facility::{CreditFacilityGrant, CreditFacilityTransition, CreditTransitionKind};
 use serde_json::{json, Value};
+
+/// The identifier seeds of one credit hold: the hold, the operation that
+/// places it, its query commitment and its relation proof digest.
+#[derive(Clone, Copy)]
+pub struct HoldSeeds {
+    pub hold: u8,
+    pub operation: u8,
+    pub query: u8,
+    pub relation: u8,
+}
+pub const FIRST_HOLD: HoldSeeds = HoldSeeds {
+    hold: 0x67,
+    operation: 0x6e,
+    query: 0x6f,
+    relation: 0x70,
+};
+pub const SECOND_HOLD: HoldSeeds = HoldSeeds {
+    hold: 0xa0,
+    operation: 0xa1,
+    query: 0xa2,
+    relation: 0xa3,
+};
+
+/// Coverage the facility has set aside for one guarantee.
+pub struct Hold {
+    pub hold_id: [u8; 32],
+    pub coverage: Opened,
+    pub receipt: Value,
+}
 
 pub struct Facility {
     pub series_id: [u8; 32],
     pub series: RegisterSeries,
     pub series_receipt: Value,
     pub facility_id: [u8; 32],
-    pub credit_hold_id: [u8; 32],
-    pub coverage_blinding: Scalar,
-    pub coverage_commitment: [u8; 32],
+    /// The facility's cap: the sum of what its holds set aside.
+    pub capacity_commitment: [u8; 32],
     pub grant: CreditFacilityGrant,
     pub grant_receipt: Value,
-    pub hold_receipt: Value,
+    pub holds: Vec<Hold>,
 }
 
+/// Register the receivable series and grant the guarantor one credit facility
+/// whose cap is the sum of `holds`, then place each hold in turn. Every hold
+/// backs one guarantee, so a scenario with two guarantees asks for two.
 pub fn open_facility(
     net: &Network,
     registered: &Registered,
-    accounts: &Accounts,
     streamed: &StreamRegistered,
+    holds: &[(HoldSeeds, Opened)],
 ) -> Facility {
     let Network {
         peers,
@@ -41,7 +70,6 @@ pub fn open_facility(
         receivable_asset_id,
         ..
     } = *registered;
-    let Accounts { ref pedersen, .. } = *accounts;
     let StreamRegistered {
         guarantor_id,
         ref guarantor,
@@ -87,12 +115,10 @@ pub fn open_facility(
         true,
     );
     let facility_id = id(0x66);
-    let credit_hold_id = id(0x67);
-    let coverage_blinding = Scalar::from(68u64);
-    let coverage_commitment = pedersen
-        .commit(&Scalar::from(100u64), &coverage_blinding)
-        .compress()
-        .to_bytes();
+    let capacity = holds
+        .iter()
+        .fold(Opened::ZERO, |sum, (_, coverage)| sum.plus(*coverage));
+    let capacity_commitment = capacity.commitment();
     let zero_commitment = [0u8; 32];
     let mut grant = CreditFacilityGrant {
         operation_id: id(0x69),
@@ -100,8 +126,8 @@ pub fn open_facility(
         guarantor_id,
         beneficiary_commitment: id(0x6a),
         rail_asset_id: cash_asset_id,
-        cap_commitment: coverage_commitment,
-        available_commitment: coverage_commitment,
+        cap_commitment: capacity_commitment,
+        available_commitment: capacity_commitment,
         held_commitment: zero_commitment,
         outstanding_commitment: zero_commitment,
         collateral_commitment: id(0x6b),
@@ -136,53 +162,65 @@ pub fn open_facility(
         grant.statement().unwrap(),
         false,
     );
-    let hold = CreditFacilityTransition {
-        operation_id: id(0x6e),
-        facility_id,
-        hold_id: credit_hold_id,
-        kind: CreditTransitionKind::Hold,
-        query_commitment: id(0x6f),
-        amount_commitment: coverage_commitment,
-        consumed_commitment: zero_commitment,
-        refund_commitment: zero_commitment,
-        before_available_commitment: coverage_commitment,
-        after_available_commitment: zero_commitment,
-        before_held_commitment: zero_commitment,
-        after_held_commitment: coverage_commitment,
-        before_outstanding_commitment: zero_commitment,
-        after_outstanding_commitment: zero_commitment,
-        before_sequence: 0,
-        expires_at: 4_102_444_800,
-        settlement_digest: zero_commitment,
-        relation_proof_digest: id(0x70),
-    };
-    let hold_receipt = submit(
-        client,
-        &authorizer,
-        &keys,
-        "defmivm.issueCreditTransition",
-        json!({"transition":{
-        "operationID":hex::encode(hold.operation_id),"facilityID":hex::encode(hold.facility_id),"holdID":hex::encode(hold.hold_id),
-        "kind":"hold","queryCommitment":hex::encode(hold.query_commitment),"amountCommitment":hex::encode(hold.amount_commitment),
-        "consumedCommitment":hex::encode(hold.consumed_commitment),"refundCommitment":hex::encode(hold.refund_commitment),
-        "beforeAvailableCommitment":hex::encode(hold.before_available_commitment),"afterAvailableCommitment":hex::encode(hold.after_available_commitment),
-        "beforeHeldCommitment":hex::encode(hold.before_held_commitment),"afterHeldCommitment":hex::encode(hold.after_held_commitment),
-        "beforeOutstandingCommitment":hex::encode(hold.before_outstanding_commitment),"afterOutstandingCommitment":hex::encode(hold.after_outstanding_commitment),
-        "beforeSequence":hold.before_sequence,"expiresAt":hold.expires_at,"settlementDigest":hex::encode(hold.settlement_digest),
-        "relationProofDigest":hex::encode(hold.relation_proof_digest)}}),
-        hold.statement().unwrap(),
-        false,
-    );
+    // Each hold moves its coverage from what the facility has available to
+    // what it holds, one facility sequence at a time.
+    let mut available = capacity;
+    let mut held = Opened::ZERO;
+    let mut placed = Vec::with_capacity(holds.len());
+    for (sequence, (seeds, coverage)) in holds.iter().enumerate() {
+        let hold = CreditFacilityTransition {
+            operation_id: id(seeds.operation),
+            facility_id,
+            hold_id: id(seeds.hold),
+            kind: CreditTransitionKind::Hold,
+            query_commitment: id(seeds.query),
+            amount_commitment: coverage.commitment(),
+            consumed_commitment: zero_commitment,
+            refund_commitment: zero_commitment,
+            before_available_commitment: available.commitment(),
+            after_available_commitment: available.minus(*coverage).commitment(),
+            before_held_commitment: held.commitment(),
+            after_held_commitment: held.plus(*coverage).commitment(),
+            before_outstanding_commitment: zero_commitment,
+            after_outstanding_commitment: zero_commitment,
+            before_sequence: sequence as u64,
+            expires_at: 4_102_444_800,
+            settlement_digest: zero_commitment,
+            relation_proof_digest: id(seeds.relation),
+        };
+        let receipt = submit(
+            client,
+            &authorizer,
+            &keys,
+            "defmivm.issueCreditTransition",
+            json!({"transition":{
+            "operationID":hex::encode(hold.operation_id),"facilityID":hex::encode(hold.facility_id),"holdID":hex::encode(hold.hold_id),
+            "kind":"hold","queryCommitment":hex::encode(hold.query_commitment),"amountCommitment":hex::encode(hold.amount_commitment),
+            "consumedCommitment":hex::encode(hold.consumed_commitment),"refundCommitment":hex::encode(hold.refund_commitment),
+            "beforeAvailableCommitment":hex::encode(hold.before_available_commitment),"afterAvailableCommitment":hex::encode(hold.after_available_commitment),
+            "beforeHeldCommitment":hex::encode(hold.before_held_commitment),"afterHeldCommitment":hex::encode(hold.after_held_commitment),
+            "beforeOutstandingCommitment":hex::encode(hold.before_outstanding_commitment),"afterOutstandingCommitment":hex::encode(hold.after_outstanding_commitment),
+            "beforeSequence":hold.before_sequence,"expiresAt":hold.expires_at,"settlementDigest":hex::encode(hold.settlement_digest),
+            "relationProofDigest":hex::encode(hold.relation_proof_digest)}}),
+            hold.statement().unwrap(),
+            false,
+        );
+        available = available.minus(*coverage);
+        held = held.plus(*coverage);
+        placed.push(Hold {
+            hold_id: hold.hold_id,
+            coverage: *coverage,
+            receipt,
+        });
+    }
     Facility {
         series_id,
         series,
         series_receipt,
         facility_id,
-        credit_hold_id,
-        coverage_blinding,
-        coverage_commitment,
+        capacity_commitment,
         grant,
         grant_receipt,
-        hold_receipt,
+        holds: placed,
     }
 }

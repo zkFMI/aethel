@@ -1,10 +1,10 @@
 use super::accounts::Accounts;
 use super::facility::Facility;
-use super::guarantee::Guaranteed;
+use super::guarantee::{Cleared, Guaranteed};
 use super::network::Network;
 use super::note_issuance::IssuedNotes;
 use super::provider::StreamRegistered;
-use super::{frost_sign, id, now, rpc, submit, threshold_range, wire};
+use super::{frost_sign, id, now, rpc, submit, threshold_range, wire, Opened};
 use aethel_core::{ReceivableIssuance, SettlementEvidence};
 use aethel_provider_sdk::StreamState;
 use aethel_zkpi::receivable::{
@@ -22,19 +22,53 @@ use curve25519_dalek::scalar::Scalar;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+/// The identifier seeds of one issuance: its zkPI instruction, the operation
+/// that records it, the issuance and its allocation nullifier.
+#[derive(Clone, Copy)]
+pub struct IssuanceSeeds {
+    pub instruction: u8,
+    pub operation: u8,
+    pub issuance: u8,
+    pub nullifier: u8,
+}
+pub const FIRST_ISSUANCE: IssuanceSeeds = IssuanceSeeds {
+    instruction: 0x82,
+    operation: 0x83,
+    issuance: 0x84,
+    nullifier: 0x85,
+};
+pub const SECOND_ISSUANCE: IssuanceSeeds = IssuanceSeeds {
+    instruction: 0xab,
+    operation: 0xac,
+    issuance: 0xad,
+    nullifier: 0xae,
+};
+
 pub struct Issued {
     pub issuance: ReceivableIssuance,
     pub issuance_receipt: Value,
-    pub face_value: u64,
+    /// The face value of the receivable note the issuance names.
+    pub face: Opened,
+    /// What the stream has pledged once this issuance is recorded.
+    pub pledged: Opened,
 }
 
+/// Issue receivable note `note_index` against the stream, bound to
+/// `guaranteed`. `pledged_before` is what earlier issuances on the stream have
+/// pledged: the zkPI proves the stream's eligible balance still covers that
+/// plus this note's face value.
+#[allow(clippy::too_many_arguments)]
 pub fn issue_receivable(
     net: &Network,
     notes: &IssuedNotes,
     accounts: &Accounts,
     streamed: &StreamRegistered,
     facility: &Facility,
+    cleared: &Cleared,
     guaranteed: &Guaranteed,
+    note_index: usize,
+    pledged_before: Opened,
+    seeds: IssuanceSeeds,
 ) -> Issued {
     let Network {
         peers,
@@ -48,29 +82,31 @@ pub fn issue_receivable(
         ..
     } = *notes;
     let Accounts { ref pedersen, .. } = *accounts;
-    let StreamRegistered {
-        due_blinding,
-        stream_id,
-        ..
-    } = *streamed;
+    let StreamRegistered { due, stream_id, .. } = *streamed;
     let Facility {
         ref series,
         series_id,
-        coverage_blinding,
-        coverage_commitment,
         ..
     } = *facility;
-    let Guaranteed {
+    let Cleared {
         ref verifier,
-        ref guarantee,
         ref frost_keys,
         ref frost_public,
         ..
+    } = *cleared;
+    let Guaranteed {
+        ref guarantee,
+        coverage,
+        ..
     } = *guaranteed;
 
-    let issued_note = &receivable_note_fixtures.notes[0];
-    let face_value = issued_note.opening.value;
-    let face_blinding = issued_note.opening.blinding;
+    let issued_note = &receivable_note_fixtures.notes[note_index];
+    let face = Opened {
+        value: issued_note.opening.value,
+        blinding: issued_note.opening.blinding,
+    };
+    let face_value = face.value;
+    let face_blinding = face.blinding;
     let face_commitment =
         curve25519_dalek::ristretto::CompressedRistretto(issued_note.output.value_commitment)
             .decompress()
@@ -95,13 +131,23 @@ pub fn issue_receivable(
         issue_stream_head["result"]["streamRoot"],
         hex::encode(issue_stream_root)
     );
+    assert_eq!(
+        issue_stream.pledged_commitment,
+        pledged_before.commitment(),
+        "the stream must have pledged what the earlier issuances pledged"
+    );
+    // The successor state names the stream's whole pledge, not this note's
+    // share of it: what was pledged before plus the face value.
+    let pledged = pledged_before.plus(face);
     let after_issue_stream = issue_stream
-        .valid_issuance_successor(issued_note.output.value_commitment)
+        .valid_issuance_successor(pledged.commitment())
         .unwrap();
+    // The stream's eligible balance is the amount due.
+    let eligible_left = due.minus(pledged);
     let eligibility_remaining = threshold_range(
         &pedersen,
-        0,
-        due_blinding - face_blinding,
+        eligible_left.value,
+        eligible_left.blinding,
         verifier.amount_bits as usize,
         ELIGIBILITY_REMAINING_CONTEXT,
     );
@@ -115,8 +161,8 @@ pub fn issue_receivable(
     );
     let price_range = threshold_range(
         &pedersen,
-        100,
-        coverage_blinding,
+        coverage.value,
+        coverage.blinding,
         verifier.price_bits as usize,
         PRICE_RANGE_CONTEXT,
     );
@@ -130,7 +176,7 @@ pub fn issue_receivable(
             max_horizon: verifier.max_horizon,
         },
         face_commitment,
-        curve25519_dalek::ristretto::CompressedRistretto(coverage_commitment)
+        curve25519_dalek::ristretto::CompressedRistretto(guarantee.coverage_commitment)
             .decompress()
             .unwrap(),
         pedersen.commit(&Scalar::from(3u64), &Scalar::from(0x81u64)),
@@ -139,7 +185,7 @@ pub fn issue_receivable(
         payer_handle,
         note_owner_handle,
         now() + 500,
-        id(0x82),
+        id(seeds.instruction),
         relation_proof_digest,
     )
     .unwrap();
@@ -149,8 +195,8 @@ pub fn issue_receivable(
         zkfmi_crypto::test_support::approve(&verifier.pq_committee, &partial_digest, 100),
     );
     let issuance = ReceivableIssuance {
-        operation_id: id(0x83),
-        issuance_id: id(0x84),
+        operation_id: id(seeds.operation),
+        issuance_id: id(seeds.issuance),
         request_id: guarantee.request_id,
         series_id,
         receivable_reference: issued_note.output.note_id,
@@ -159,7 +205,7 @@ pub fn issue_receivable(
         before_stream_state_version: issue_stream.version,
         before_stream_state_root: issue_stream_root,
         after_pledged_commitment: after_issue_stream.pledged_commitment,
-        allocation_nullifier: id(0x85),
+        allocation_nullifier: id(seeds.nullifier),
         credit_decision_id: None,
         guarantee_id: Some(guarantee.guarantee_id),
         funding_quote_id: None,
@@ -233,6 +279,7 @@ pub fn issue_receivable(
     Issued {
         issuance,
         issuance_receipt,
-        face_value,
+        face,
+        pledged,
     }
 }

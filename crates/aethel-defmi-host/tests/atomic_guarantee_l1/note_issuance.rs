@@ -19,7 +19,14 @@ pub struct IssuedNotes {
     pub receivable_note_receipts: Vec<Value>,
 }
 
-pub fn issue_notes(net: &Network, registered: &Registered) -> IssuedNotes {
+/// `receivable_faces` are the face values of the four receivable notes the CSD
+/// issues. A scenario issues its receivables from the first of them; the rest
+/// complete the ring.
+pub fn issue_notes(
+    net: &Network,
+    registered: &Registered,
+    receivable_faces: [u64; 4],
+) -> IssuedNotes {
     let Registered {
         provider_id,
         cash_asset_id,
@@ -106,9 +113,9 @@ pub fn issue_notes(net: &Network, registered: &Registered) -> IssuedNotes {
     .unwrap();
     assert_eq!(cash_ring.len(), cash_note_fixtures.notes.len());
 
-    // The receivable ring obeys the same rule as the cash ring: the lender's
-    // note plus three real CSD-issued decoys, never a ring of three.
-    let receivable_note_values = [100, 100, 100, 100];
+    // The receivable ring obeys the same rule as the cash ring: four real
+    // CSD-issued notes, never a ring of three.
+    let receivable_note_values = receivable_faces;
     let receivable_note_evidence = receivable_note_values
         .iter()
         .enumerate()

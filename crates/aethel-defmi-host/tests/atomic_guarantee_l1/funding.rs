@@ -1,14 +1,12 @@
 use super::accounts::Accounts;
-use super::facility::Facility;
 use super::guarantee::Guaranteed;
 use super::network::Network;
 use super::provider::StreamRegistered;
 use super::registry::Registered;
-use super::{frost_sign, id, rpc, submit, wire};
+use super::{frost_sign, id, state_root, submit, wire, Balance};
 use aethel_defmi_host::collateral::GuaranteeFunding;
 use aethel_defmi_host::onchain_servicing::{prove_amount, AmountPurpose};
 use aethel_provider_sdk::{sign_provider_statement, test_support as provider_fixture};
-use curve25519_dalek::scalar::Scalar;
 use defmi::notes::{RecoverySlot, Wallet};
 use rand_core::OsRng;
 use serde_json::{json, Value};
@@ -17,15 +15,22 @@ pub struct Funded {
     pub guarantor_recovery_wallet: Wallet,
     pub recovery_slot: RecoverySlot,
     pub funding_receipt: Value,
+    /// The funding account once the coverage has left it for the escrow.
+    pub source_after: Balance,
 }
 
+/// Move the guarantee's coverage from the guarantor's funding account into
+/// the guarantee's own escrow, and name the note key its recovery will go to.
+/// `source` is the funding account as it stands, so a second guarantee funded
+/// from the same account starts from what the first one left.
 pub fn fund_guarantee(
     net: &Network,
     registered: &Registered,
     accounts: &Accounts,
     streamed: &StreamRegistered,
-    facility: &Facility,
     guaranteed: &Guaranteed,
+    source: Balance,
+    operation: u8,
 ) -> Funded {
     let Network {
         peers,
@@ -43,56 +48,50 @@ pub fn fund_guarantee(
         ref owner_keys,
         ref owner_public,
         source_handle,
-        ref source_account,
         ..
     } = *accounts;
-    let Facility {
-        credit_hold_id,
-        coverage_blinding,
-        coverage_commitment,
+    let Guaranteed {
+        ref guarantee,
+        coverage,
         ..
-    } = *facility;
+    } = *guaranteed;
     let artifact_key = &streamed.artifact_key;
-    let guarantee = &guaranteed.guarantee;
     let mut note_rng = OsRng;
 
     let guarantor_recovery_wallet = Wallet::new(&mut note_rng);
     let recovery_slot = RecoverySlot::new(&guarantor_recovery_wallet.address, &mut note_rng);
-    let funding_before_root = hex::decode(
-        rpc(client, "defmivm.stateRoot", json!({}))["stateRoot"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap()
-    .try_into()
-    .unwrap();
+    let funding_before_root = state_root(client);
     let funding = GuaranteeFunding {
-        operation_id: id(0x7f),
+        operation_id: id(operation),
         guarantee_id: guarantee.guarantee_id,
         source_handle,
-        source_sequence: 0,
-        source_before: source_account.commitment,
+        source_sequence: source.sequence,
+        source_before: source.funds.commitment(),
         recovery_slot: recovery_slot.clone(),
     };
     let funding_statement = funding.statement().unwrap();
     let funding_consent = funding
-        .owner_message(funding_before_root, coverage_commitment, credit_hold_id)
+        .owner_message(
+            funding_before_root,
+            guarantee.coverage_commitment,
+            guarantee.backing.hold_id,
+        )
         .unwrap();
-    let source_delta_blinding = Scalar::from(45u64) - coverage_blinding;
+    let source_after = source.debited(coverage);
     let source_proof = prove_amount(
         AmountPurpose::FundingBalance {
             statement: funding_statement,
         },
-        30,
-        source_delta_blinding,
+        source_after.funds.value,
+        source_after.funds.blinding,
     )
     .unwrap();
     let funding_coverage_proof = prove_amount(
         AmountPurpose::FundingCoverage {
             statement: funding_statement,
         },
-        100,
-        coverage_blinding,
+        coverage.value,
+        coverage.blinding,
     )
     .unwrap();
     let funding_owner_signature = frost_sign(&owner_keys, &owner_public, &funding_consent)
@@ -124,5 +123,6 @@ pub fn fund_guarantee(
         guarantor_recovery_wallet,
         recovery_slot,
         funding_receipt,
+        source_after,
     }
 }
