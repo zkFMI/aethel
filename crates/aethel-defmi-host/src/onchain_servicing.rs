@@ -631,4 +631,6 @@ pub(crate) fn apply(state: &mut State, action: ServicingAction, now: u64) -> Res
 }
 
 #[cfg(test)]
+mod movement_tests;
+#[cfg(test)]
 mod tests;

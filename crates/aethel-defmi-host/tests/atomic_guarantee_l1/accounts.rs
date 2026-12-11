@@ -21,19 +21,27 @@ pub struct Accounts {
     /// What the creditor's cash account opens to when it is opened.
     pub creditor_funds: Opened,
     pub collection_account: AccountOpening,
+    /// What the installment's collection account opens to when it is opened.
+    pub collection_funds: Opened,
     pub source_account_receipt: Value,
     pub creditor_account_receipt: Value,
     pub collection_account_receipt: Value,
 }
 
+/// Open a cash account on the ledger and wait for the chain to accept it.
+pub fn open_account(net: &Network, opening: &AccountOpening) -> Value {
+    submit(
+        &net.peers[0],
+        &net.authorizer,
+        &net.keys,
+        "defmivm.issueAccount",
+        json!({"opening":{"handle":hex::encode(opening.handle),"assetID":hex::encode(opening.asset_id),"commitment":hex::encode(opening.commitment),"issuanceNonce":hex::encode(opening.issuance_nonce)}}),
+        opening.statement().unwrap(),
+        false,
+    )
+}
+
 pub fn open_accounts(net: &Network, registered: &Registered) -> Accounts {
-    let Network {
-        peers,
-        keys,
-        authorizer,
-        ..
-    } = net;
-    let client = &peers[0];
     let Registered { cash_asset_id, .. } = *registered;
     let mut note_rng = OsRng;
 
@@ -61,35 +69,11 @@ pub fn open_accounts(net: &Network, registered: &Registered) -> Accounts {
         creditor_funds,
         id(0x47),
     );
-    let collection_account = account(id(0x48), Opened::new(0, 47), id(0x49));
-    let open_account = |opening: &AccountOpening| json!({"opening":{"handle":hex::encode(opening.handle),"assetID":hex::encode(opening.asset_id),"commitment":hex::encode(opening.commitment),"issuanceNonce":hex::encode(opening.issuance_nonce)}});
-    let source_account_receipt = submit(
-        client,
-        &authorizer,
-        &keys,
-        "defmivm.issueAccount",
-        open_account(&source_account),
-        source_account.statement().unwrap(),
-        false,
-    );
-    let creditor_account_receipt = submit(
-        client,
-        &authorizer,
-        &keys,
-        "defmivm.issueAccount",
-        open_account(&creditor_account),
-        creditor_account.statement().unwrap(),
-        false,
-    );
-    let collection_account_receipt = submit(
-        client,
-        &authorizer,
-        &keys,
-        "defmivm.issueAccount",
-        open_account(&collection_account),
-        collection_account.statement().unwrap(),
-        false,
-    );
+    let collection_funds = Opened::new(0, 47);
+    let collection_account = account(id(0x48), collection_funds, id(0x49));
+    let source_account_receipt = open_account(net, &source_account);
+    let creditor_account_receipt = open_account(net, &creditor_account);
+    let collection_account_receipt = open_account(net, &collection_account);
     Accounts {
         owner_keys,
         owner_public,
@@ -100,6 +84,7 @@ pub fn open_accounts(net: &Network, registered: &Registered) -> Accounts {
         creditor_account,
         creditor_funds,
         collection_account,
+        collection_funds,
         source_account_receipt,
         creditor_account_receipt,
         collection_account_receipt,

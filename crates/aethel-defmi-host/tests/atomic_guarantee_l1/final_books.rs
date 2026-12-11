@@ -2,7 +2,7 @@
 //! block of its last draw.
 
 use super::claim::PreparedClaim;
-use super::claim_settlement::{account_snapshots, assert_peers};
+use super::claim_settlement::{assert_peers, require_account};
 use super::network::Network;
 use super::{rpc, settled_root, Balance, Opened};
 use serde_json::{json, Value};
@@ -66,19 +66,7 @@ pub(super) fn read(net: &Network, books: &Books<'_>) -> Value {
 
     let mut accounts = serde_json::Map::new();
     for (name, handle, expected) in books.balances {
-        let snapshots = account_snapshots(peers, *handle);
-        assert_peers(name, &snapshots, &root);
-        assert_eq!(
-            snapshots[0]["commitment"],
-            hex::encode(expected.funds.commitment()),
-            "{name} must open to {} units",
-            expected.funds.value
-        );
-        assert_eq!(
-            snapshots[0]["sequence"], expected.sequence,
-            "{name} must have moved {} times",
-            expected.sequence
-        );
+        let snapshots = require_account(peers, &root, name, *handle, *expected);
         accounts.insert(name.to_string(), json!(snapshots));
     }
 

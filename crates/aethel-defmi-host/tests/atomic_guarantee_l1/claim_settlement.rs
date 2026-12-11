@@ -71,46 +71,25 @@ pub(super) fn settle(
         "no recovery note may exist before the claim"
     );
     let escrow_handle = funded_before.escrow();
-    let read_accounts = |label: &str, root: &Value| {
-        let read = |name: &str, handle: [u8; 32]| {
-            let snapshots = account_snapshots(peers, handle);
-            assert_peers(&format!("{name} {label}"), &snapshots, root);
-            snapshots
-        };
-        (
-            read("source", cash.source_handle),
-            read("recipient", cash.recipient_handle),
-            read("escrow", escrow_handle),
-        )
-    };
-    let require_balance = |snapshots: &[Value], expected: Balance, what: &str| {
-        assert_eq!(
-            snapshots[0]["commitment"],
-            hex::encode(expected.funds.commitment()),
-            "{what} must open to {} units",
-            expected.funds.value
-        );
-        assert_eq!(
-            snapshots[0]["sequence"], expected.sequence,
-            "{what} must have moved {} times",
-            expected.sequence
-        );
-    };
-    let (source_before, recipient_before, escrow_before) =
-        read_accounts("before claim", &root_before);
-    require_balance(&source_before, cash.source, "the funding account before");
-    require_balance(
-        &recipient_before,
-        cash.recipient,
-        "the creditor's account before",
+    let before =
+        |name: &str, handle, expected| require_account(peers, &root_before, name, handle, expected);
+    let source_before = before(
+        "the funding account before the claim",
+        cash.source_handle,
+        cash.source,
     );
-    require_balance(
-        &escrow_before,
+    let recipient_before = before(
+        "the creditor's account before the claim",
+        cash.recipient_handle,
+        cash.recipient,
+    );
+    let escrow_before = before(
+        "the escrow before the claim",
+        escrow_handle,
         Balance {
             sequence: 0,
             funds: coverage,
         },
-        "the escrow before",
     );
 
     let envelope = prepared.envelope(net, state_root(client));
@@ -121,17 +100,21 @@ pub(super) fn settle(
     );
     let root_after = settled_root(peers, "after the claim");
     assert_eq!(root_after, tx["afterRoot"]);
-    let (source_after, recipient_after, escrow_after) = read_accounts("after claim", &root_after);
     let source_expected = cash.source.credited(coverage.minus(prepared.amount));
     let recipient_expected = cash.recipient.credited(prepared.amount);
-    require_balance(&source_after, source_expected, "the funding account after");
-    require_balance(
-        &recipient_after,
-        recipient_expected,
-        "the creditor's account after",
+    let after =
+        |name: &str, handle, expected| require_account(peers, &root_after, name, handle, expected);
+    let source_after = after(
+        "the funding account after the claim",
+        cash.source_handle,
+        source_expected,
     );
-    assert_eq!(escrow_after[0]["commitment"], hex::encode([0; 32]));
-    assert_eq!(escrow_after[0]["sequence"], 1);
+    let recipient_after = after(
+        "the creditor's account after the claim",
+        cash.recipient_handle,
+        recipient_expected,
+    );
+    let escrow_after = after("the escrow after the claim", escrow_handle, EMPTIED_ESCROW);
     Settled {
         tx,
         envelope,
@@ -314,6 +297,40 @@ pub(super) fn observe(
     }
 }
 
+/// An escrow once its guarantee has been drawn: moved once, holding nothing.
+pub(super) const EMPTIED_ESCROW: Balance = Balance {
+    sequence: 1,
+    funds: Opened::ZERO,
+};
+
+/// One accepted draw as a scenario's report carries it: the claim, the
+/// transaction with the roots around it, the cash it moved, and what the
+/// draw's block recorded for the facility, the clearing hold, the funding,
+/// the repayment book and the two notes.
+pub(super) fn draw_report(
+    prepared: &PreparedClaim,
+    settled: &Settled,
+    observed: &Observed,
+) -> Value {
+    json!({
+        "units":prepared.amount.value,
+        "claimID":hex::encode(prepared.claim.claim_id),
+        "claimCommitment":hex::encode(prepared.claim.claim_amount_commitment),
+        "settlementDigest":hex::encode(prepared.draw_digest),
+        "tx":settled.tx,
+        "rootBefore":settled.root_before,"rootAfter":settled.root_after,
+        "escrowHandle":hex::encode(settled.escrow_handle),
+        "cashAccounts":{"before":settled.accounts_before,"after":settled.accounts_after},
+        "unitsAfter":{"fundingAccount":settled.source_after.funds.value,"creditorAccount":settled.recipient_after.funds.value},
+        "facilityDraw":observed.cash_draw,"clearing":observed.clearing,
+        "funding":observed.funding,"escrow":observed.escrow,"servicing":observed.servicing,
+        "nativeNoteSettlement":{"recoveryOutput":observed.recovery_note,"retainedReceivableOutput":observed.retained_note,
+            "spentInputSerial":observed.spent_input,
+            "unitsOpenedByGuarantorRecoveryWallet":observed.recovered_units,
+            "unitsOpenedByCreditorWallet":observed.retained_units},
+    })
+}
+
 /// The guarantee's funding as the chain holds it, with the response it came
 /// in. It is decoded with the host's own record type, so a field the query no
 /// longer answers stops the run here instead of comparing as null later.
@@ -375,6 +392,32 @@ pub(super) fn account_snapshots(peers: &[AvalancheRpcClient], handle: [u8; 32]) 
             )
         })
         .collect()
+}
+
+/// Require that every validator, at `root`, holds the account as `expected`:
+/// it opens to those funds and has moved that many times. Returns each
+/// validator's answer.
+pub(super) fn require_account(
+    peers: &[AvalancheRpcClient],
+    root: &Value,
+    name: &str,
+    handle: [u8; 32],
+    expected: Balance,
+) -> Vec<Value> {
+    let snapshots = account_snapshots(peers, handle);
+    assert_peers(name, &snapshots, root);
+    assert_eq!(
+        snapshots[0]["commitment"],
+        hex::encode(expected.funds.commitment()),
+        "{name} must open to {} units",
+        expected.funds.value
+    );
+    assert_eq!(
+        snapshots[0]["sequence"], expected.sequence,
+        "{name} must have moved {} times",
+        expected.sequence
+    );
+    snapshots
 }
 
 fn note_snapshots(peers: &[AvalancheRpcClient], note_id: [u8; 32]) -> Vec<Value> {

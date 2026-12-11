@@ -26,6 +26,14 @@
 //! with the three refusals they met, both draws, and the final state as each
 //! validator answers it.
 //!
+//! `a_native_repayment_is_counted_before_the_guarantee_pays` is one guarantee
+//! and a repayment the borrower settles on the ledger, into the installment's
+//! collection account, after the claim has been prepared. `EVIDENCE_DIR`
+//! receives `l1-native-payment.json`: every receipt, the two refusals met
+//! while the payment was unrecorded, the refused second recording, the
+//! refused claim once it was recorded, the draw, and the final state as each
+//! validator answers it.
+//!
 //! Give the network a host built by `cargo build --release -p
 //! aethel-defmi-host --bin aethel-defmi-host` and copied out of `target`
 //! before any test runs: `cargo test` puts its own build of the host at the
@@ -63,8 +71,12 @@ mod funding;
 mod guarantee;
 #[path = "atomic_guarantee_l1/issuance.rs"]
 mod issuance;
+#[path = "atomic_guarantee_l1/ledger_payment.rs"]
+mod ledger_payment;
 #[path = "atomic_guarantee_l1/native_notes.rs"]
 mod native_notes;
+#[path = "atomic_guarantee_l1/native_payment.rs"]
+mod native_payment;
 #[path = "atomic_guarantee_l1/network.rs"]
 mod network;
 #[path = "atomic_guarantee_l1/note_issuance.rs"]
@@ -158,4 +170,15 @@ fn two_guarantees_recover_only_what_a_late_payment_left() {
     let accounts = accounts::open_accounts(&net, &registered);
     let streamed = provider::register_stream(&net, &registered, &accounts);
     split_recovery::run(&net, &registered, &notes, &accounts, &streamed);
+}
+
+#[test]
+#[ignore = "requires the dedicated five-validator network and the parent API build"]
+fn a_native_repayment_is_counted_before_the_guarantee_pays() {
+    let net = network::connect("native-payment");
+    let registered = registry::register(&net);
+    let notes = note_issuance::issue_notes(&net, &registered, [100, 100, 100, 100]);
+    let accounts = accounts::open_accounts(&net, &registered);
+    let streamed = provider::register_stream(&net, &registered, &accounts);
+    native_payment::run(&net, &registered, &notes, &accounts, &streamed);
 }

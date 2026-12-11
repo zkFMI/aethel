@@ -4,14 +4,14 @@ use curve25519_dalek::scalar::Scalar;
 use defmi_avalanche_vm::state::AccountRecord;
 use zkfmi_zk::pedersen::Pedersen;
 
-fn commitment(units: u64, blinding: u64) -> Commitment {
+pub(super) fn commitment(units: u64, blinding: u64) -> Commitment {
     Pedersen::new(b"qomm:defmi:v1")
         .commit_u64(units, &Scalar::from(blinding))
         .compress()
         .to_bytes()
 }
 
-fn book() -> CollectionBook {
+pub(super) fn book() -> CollectionBook {
     CollectionBook {
         terms: CollectionTerms {
             stream_id: [2; 32],

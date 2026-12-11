@@ -41,8 +41,23 @@ pub struct Serviced {
     pub default_receipt: Value,
 }
 
-fn submit_command(net: &Network, command: &ServicingCommand) -> Value {
+/// Submit a servicing command and wait for the chain to accept it.
+pub fn submit_command(net: &Network, command: &ServicingCommand) -> Value {
     submit(
+        &net.peers[0],
+        &net.authorizer,
+        &net.keys,
+        "defmivm.issueAethelServicing",
+        json!({"request":wire(command)}),
+        command.statement().unwrap(),
+        true,
+    )
+}
+
+/// Hand a servicing command to one validator without waiting for what
+/// consensus does with it: the way to offer one the chain must refuse.
+pub fn offer_command(net: &Network, command: &ServicingCommand) -> Value {
+    issue(
         &net.peers[0],
         &net.authorizer,
         &net.keys,
@@ -175,17 +190,7 @@ fn refused_while_suspended(
     let suspension_receipt = control(0x90, ParticipantControlKind::Suspend);
     let refused = require_refusal(
         peers,
-        || {
-            issue(
-                client,
-                &authorizer,
-                &keys,
-                "defmivm.issueAethelServicing",
-                json!({"request":wire(receipt)}),
-                receipt.statement().unwrap(),
-                true,
-            )
-        },
+        || offer_command(net, receipt),
         SUSPENDED_REFUSAL,
         "defmivm.issueAethelServicing under a suspended participant",
     );
@@ -211,16 +216,13 @@ pub struct Assessed {
     pub assessment: Assessment,
 }
 
-/// Prove that the installment is short of what is due, given everything
-/// `paid` toward it so far, and read back the assessment the chain recorded.
-/// A later payment or recovery makes that assessment stale; the creditor then
-/// assesses again against the new total.
-pub fn assess_shortfall(
-    net: &Network,
+/// The command that proves, as of now, that the installment is short of what
+/// is due given everything `paid` toward it so far, with the time it names.
+pub fn shortfall_assessment(
     streamed: &StreamRegistered,
     paid: Opened,
     operation: u8,
-) -> Assessed {
+) -> (ServicingCommand, u64) {
     let evaluated_at = now();
     // The chain checks due - paid - 1 >= 0, which is a shortfall of at least
     // one unit.
@@ -239,20 +241,32 @@ pub fn assess_shortfall(
         short_of_due.blinding,
     )
     .unwrap();
-    let receipt = submit_command(
-        net,
-        &ServicingCommand {
-            operation_id: id(operation),
-            action: ServicingAction::Assess {
-                stream: streamed.stream_id,
-                evaluated_at,
-                shortfalls: vec![ShortfallProof {
-                    installment: 1,
-                    proof,
-                }],
-            },
+    let command = ServicingCommand {
+        operation_id: id(operation),
+        action: ServicingAction::Assess {
+            stream: streamed.stream_id,
+            evaluated_at,
+            shortfalls: vec![ShortfallProof {
+                installment: 1,
+                proof,
+            }],
         },
-    );
+    };
+    (command, evaluated_at)
+}
+
+/// Prove that the installment is short of what is due, given everything
+/// `paid` toward it so far, and read back the assessment the chain recorded.
+/// A later payment or recovery makes that assessment stale; the creditor then
+/// assesses again against the new total.
+pub fn assess_shortfall(
+    net: &Network,
+    streamed: &StreamRegistered,
+    paid: Opened,
+    operation: u8,
+) -> Assessed {
+    let (command, evaluated_at) = shortfall_assessment(streamed, paid, operation);
+    let receipt = submit_command(net, &command);
     let snapshot = servicing_snapshot(net, 0, streamed.stream_id);
     let assessment: Assessment =
         serde_json::from_value(snapshot["result"]["book"]["currentAssessment"].clone())

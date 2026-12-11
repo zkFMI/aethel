@@ -15,7 +15,9 @@
 
 use super::accounts::Accounts;
 use super::claim::{self, ClaimInputs, ClaimSeeds, Installment, PreparedClaim, FIRST_CLAIM};
-use super::claim_settlement::{self, ClaimCash, Observed, Settled, STALE_SHORTFALL_REFUSAL};
+use super::claim_settlement::{
+    self, draw_report, ClaimCash, EMPTIED_ESCROW, STALE_SHORTFALL_REFUSAL,
+};
 use super::evidence::{onboarding_receipts, require_every_block_listed};
 use super::facility::{self, Facility, HoldSeeds};
 use super::final_books::{self, Books, Drawn};
@@ -526,32 +528,6 @@ pub fn run(
         serde_json::to_vec_pretty(&report).unwrap(),
     )
     .unwrap();
-}
-
-/// An escrow once its guarantee has been drawn: moved once, holding nothing.
-const EMPTIED_ESCROW: Balance = Balance {
-    sequence: 1,
-    funds: Opened::ZERO,
-};
-
-fn draw_report(prepared: &PreparedClaim, settled: &Settled, observed: &Observed) -> Value {
-    json!({
-        "units":prepared.amount.value,
-        "claimID":hex::encode(prepared.claim.claim_id),
-        "claimCommitment":hex::encode(prepared.claim.claim_amount_commitment),
-        "settlementDigest":hex::encode(prepared.draw_digest),
-        "tx":settled.tx,
-        "rootBefore":settled.root_before,"rootAfter":settled.root_after,
-        "escrowHandle":hex::encode(settled.escrow_handle),
-        "cashAccounts":{"before":settled.accounts_before,"after":settled.accounts_after},
-        "unitsAfter":{"fundingAccount":settled.source_after.funds.value,"creditorAccount":settled.recipient_after.funds.value},
-        "facilityDraw":observed.cash_draw,"clearing":observed.clearing,
-        "funding":observed.funding,"escrow":observed.escrow,"servicing":observed.servicing,
-        "nativeNoteSettlement":{"recoveryOutput":observed.recovery_note,"retainedReceivableOutput":observed.retained_note,
-            "spentInputSerial":observed.spent_input,
-            "unitsOpenedByGuarantorRecoveryWallet":observed.recovered_units,
-            "unitsOpenedByCreditorWallet":observed.retained_units},
-    })
 }
 
 /// A claim the chain refused, with each refusal: which of the scenario's
