@@ -581,10 +581,7 @@ pub(crate) fn apply(state: &mut State, action: ServicingAction, now: u64) -> Res
             }
             let (_, cursor) = book.row(receipt.installment)?;
             let statement = receipt.statement(book.terms.digest()?)?;
-            state
-                .aethel
-                .provider(&book.terms.creditor_provider)
-                .map_err(|e| e.to_string())?
+            crate::execution::current_provider(state, book.terms.creditor_provider, now)?
                 .verify_new_signature(&statement, &signature, now)
                 .map_err(|e| e.to_string())?;
             verify_amount(

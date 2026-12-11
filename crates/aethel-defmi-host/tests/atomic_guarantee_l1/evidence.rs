@@ -111,6 +111,7 @@ pub fn draw_and_report(
     } = *issued;
     let Serviced {
         ref servicing_receipt,
+        ref suspended_payment,
         ref payment_receipt,
         ref assessment_receipt,
         ref assessment,
@@ -173,6 +174,7 @@ pub fn draw_and_report(
         "cashCommitments":{"source":hex::encode(source_account.commitment),"creditor":hex::encode(creditor_account.commitment),"collection":hex::encode(collection_account.commitment)},
         "nextStateRoot":rpc(client,"defmivm.stateRoot",json!({}))["stateRoot"],
         "repayment":{"dueUnits":100,"paidUnits":60,"shortfallUnits":40,"assessedAt":assessed_at},
+        "suspendedParticipantPayment":suspended_payment,
         "nativeNotes":{"cashRingSize":cash_ring.len(),"receivableRingSize":receivable_note_fixtures.notes.len(),
           "cashNoteIDs":cash_note_fixtures.notes.iter().map(|note|hex::encode(note.output.note_id)).collect::<Vec<_>>(),
           "receivableNoteIDs":receivable_note_fixtures.notes.iter().map(|note|hex::encode(note.output.note_id)).collect::<Vec<_>>()},

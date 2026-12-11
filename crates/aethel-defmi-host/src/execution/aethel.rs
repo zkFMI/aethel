@@ -6,8 +6,9 @@
 
 use aethel_core::{
     CreditDecision, DefaultAttestation, FundingQuote, GuaranteeClaim, GuaranteeCommitment,
-    GuaranteeRelease, LossLayer, ProviderCapability, ReceivableIssuance, RegisterProvider,
-    RegisterSeries, RegisterStream, RotateProviderKey, SetProviderStatus, StreamTransition,
+    GuaranteeRelease, LossLayer, ProviderCapability, ProviderDefinition, ReceivableIssuance,
+    RegisterProvider, RegisterSeries, RegisterStream, RotateProviderKey, SetProviderStatus,
+    StreamTransition,
 };
 use aethel_deccp::{
     AethelDeCcpAdapter, AethelGuaranteeBinding, AethelGuaranteeClaim, AethelGuaranteeOffer,
@@ -849,7 +850,32 @@ fn validate_provider_identity(state: &State, request: &RegisterProvider) -> Resu
     Ok(())
 }
 
-fn validate_provider_runtime(
+/// The provider behind a signature on new work. Its registry entry must
+/// still be the quote-key epoch of an active DeFMI participant: a key the
+/// participant has rotated away from, or a suspended participant's key,
+/// authorizes nothing, whichever command carries the signature.
+pub(crate) fn current_provider(
+    state: &State,
+    provider_id: [u8; 32],
+    timestamp: u64,
+) -> Result<&ProviderDefinition, String> {
+    let provider = state
+        .aethel
+        .provider(&provider_id)
+        .map_err(|error| error.to_string())?;
+    let participant = require_active_participant(state, provider.participant_id)?;
+    if timestamp < participant.valid_from
+        || timestamp > participant.valid_until
+        || participant.keys.quote.public_key != provider.public_key
+        || provider.artifact_key.pq_public_key()
+            != Some(participant.keys.quote.pq_public_key.as_slice())
+    {
+        return Err("Aethel provider no longer matches its active participant key epoch".into());
+    }
+    Ok(provider)
+}
+
+pub(super) fn validate_provider_runtime(
     state: &State,
     provider_id: [u8; 32],
     capability: ProviderCapability,
@@ -862,15 +888,7 @@ fn validate_provider_runtime(
     if !provider.has(capability, timestamp) {
         return Err("Aethel provider capability is inactive at execution time".into());
     }
-    let participant = require_active_participant(state, provider.participant_id)?;
-    if timestamp < participant.valid_from
-        || timestamp > participant.valid_until
-        || participant.keys.quote.public_key != provider.public_key
-        || provider.artifact_key.pq_public_key()
-            != Some(participant.keys.quote.pq_public_key.as_slice())
-    {
-        return Err("Aethel provider no longer matches its active participant key epoch".into());
-    }
+    current_provider(state, provider_id, timestamp)?;
     if capability == ProviderCapability::Guarantor {
         let authority = provider
             .guarantee_authority

@@ -7,6 +7,8 @@ mod aethel;
 mod collateral;
 mod deccp;
 
+pub(crate) use aethel::current_provider;
+
 pub(crate) fn execute(
     state: &mut State,
     method: &str,

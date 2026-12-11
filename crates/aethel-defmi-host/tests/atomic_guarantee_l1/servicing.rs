@@ -2,7 +2,7 @@ use super::guarantee::Guaranteed;
 use super::network::Network;
 use super::provider::StreamRegistered;
 use super::registry::Registered;
-use super::{id, now, rpc, submit, wire};
+use super::{id, issue, now, rpc, submit, wait_refused, wire};
 use aethel_core::{DefaultAttestation, StreamTransition};
 use aethel_defmi_host::onchain_servicing::{
     prove_amount, AmountPurpose, CreditorReceipt, ServicingAction, ServicingCommand, ShortfallProof,
@@ -11,11 +11,20 @@ use aethel_provider_sdk::{
     sign_artifact, sign_provider_statement, test_support as provider_fixture, StreamState,
     StreamStatus,
 };
+use defmi::participant::{ParticipantControl, ParticipantControlKind};
 use serde_json::{json, Value};
 use std::time::Duration;
 
+/// What every validator says of a provider-signed command once the signer's
+/// DeFMI participant is suspended.
+const SUSPENDED_REFUSAL: &str = "Aethel references an inactive DeFMI participant";
+
 pub struct Serviced {
     pub servicing_receipt: Value,
+    /// The creditor's receipt as the chain treated it while the creditor's
+    /// participant was suspended: the suspension, the refusal each validator
+    /// recorded, and the reactivation.
+    pub suspended_payment: Value,
     pub payment_receipt: Value,
     pub assessment_receipt: Value,
     pub assessment: aethel_defmi_host::onchain_servicing::Assessment,
@@ -39,6 +48,7 @@ pub fn service_to_default(
     } = net;
     let client = &peers[0];
     let Registered {
+        participant_id,
         provider_id,
         ref quote_signer,
         ..
@@ -100,6 +110,76 @@ pub fn service_to_default(
             proof: payment_proof,
         },
     };
+    // The receipt is new work under the creditor's provider key, and that key
+    // counts only while its DeFMI participant is active. A counted receipt is
+    // never taken back, so the chain has to refuse it up front: suspend the
+    // participant, offer the receipt, and require every validator's refusal
+    // before reactivating and posting the same receipt for real.
+    let control = |operation: u8, kind: ParticipantControlKind| {
+        let sequence = rpc(
+            client,
+            "defmivm.participant",
+            json!({"participantID":hex::encode(participant_id)}),
+        )["sequence"]
+            .as_u64()
+            .unwrap();
+        let request = ParticipantControl {
+            operation_id: id(operation),
+            participant_id,
+            expected_sequence: sequence,
+            kind,
+            reason_digest: id(0x92),
+        };
+        submit(
+            client,
+            &authorizer,
+            &keys,
+            "defmivm.issueParticipantControl",
+            json!({"control":{
+                "operationID":hex::encode(request.operation_id),
+                "participantID":hex::encode(request.participant_id),
+                "expectedSequence":request.expected_sequence,
+                "kind":request.kind,
+                "reasonDigest":hex::encode(request.reason_digest)
+            }}),
+            request.statement().unwrap(),
+            false,
+        )
+    };
+    let suspension_receipt = control(0x90, ParticipantControlKind::Suspend);
+    let root_suspended = rpc(client, "defmivm.stateRoot", json!({}))["stateRoot"].clone();
+    let offered = issue(
+        client,
+        &authorizer,
+        &keys,
+        "defmivm.issueAethelServicing",
+        json!({"request":wire(&post_payment)}),
+        post_payment.statement().unwrap(),
+        true,
+    );
+    let refusals = wait_refused(
+        peers,
+        &offered,
+        "defmivm.issueAethelServicing under a suspended participant",
+    );
+    assert_eq!(refusals.len(), 5, "every validator must answer the receipt");
+    for refusal in &refusals {
+        assert_eq!(
+            refusal["reason"], SUSPENDED_REFUSAL,
+            "a suspended participant's receipt must be refused for that reason: {refusal}"
+        );
+    }
+    assert_eq!(
+        root_suspended,
+        rpc(client, "defmivm.stateRoot", json!({}))["stateRoot"],
+        "a refused receipt must not change the ledger"
+    );
+    let reactivation_receipt = control(0x91, ParticipantControlKind::Activate);
+    let suspended_payment = json!({
+        "suspension":suspension_receipt,
+        "refused":{"txID":offered["txID"],"refusedBy":refusals},
+        "reactivation":reactivation_receipt,
+    });
     let payment_receipt = submit(
         client,
         &authorizer,
@@ -225,6 +305,7 @@ pub fn service_to_default(
     );
     Serviced {
         servicing_receipt,
+        suspended_payment,
         payment_receipt,
         assessment_receipt,
         assessment,

@@ -52,7 +52,7 @@ mod servicing;
 mod support;
 
 use chain::{
-    approval_json, evidence_dir, frost_key_packages, frost_sign, id, now, purpose_key, rpc,
+    approval_json, evidence_dir, frost_key_packages, frost_sign, id, issue, now, purpose_key, rpc,
     run_dir, submit, threshold_range, verifier_wire, wait_accepted, wait_refused, wire,
 };
 

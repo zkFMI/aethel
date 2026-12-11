@@ -1,5 +1,8 @@
 use super::{
-    aethel::{domain_field, ensure_global_operation_unused, record_global_operation},
+    aethel::{
+        domain_field, ensure_global_operation_unused, record_global_operation,
+        validate_provider_runtime,
+    },
     authorize, require_keys,
 };
 use crate::{
@@ -10,7 +13,7 @@ use crate::{
     onchain_servicing::{verify_amount, AmountPurpose, ClaimAllocation, ClaimLimitProof},
     state::{id_key, State},
 };
-use aethel_core::{GuaranteeClaim, GuaranteeStatus};
+use aethel_core::{GuaranteeClaim, GuaranteeStatus, ProviderCapability};
 use aethel_zkpi::frost;
 use defmi::facility::{QuorumAuthorizer, ZERO};
 use defmi_avalanche_vm::{
@@ -130,6 +133,12 @@ pub(super) fn fund(
         draw: None,
     };
     let consent = request.owner_message(state.root(), cash.coverage, cash.hold)?;
+    validate_provider_runtime(
+        state,
+        guarantee.provider_id,
+        ProviderCapability::Guarantor,
+        now,
+    )?;
     state
         .aethel
         .provider(&guarantee.provider_id)

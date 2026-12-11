@@ -149,6 +149,28 @@ pub fn submit(
     authorizer: &QuorumAuthorizer,
     signers: &BTreeMap<String, defmi::governance::GovernanceSigner>,
     method: &str,
+    params: Value,
+    statement: [u8; 32],
+    application: bool,
+) -> Value {
+    let issued = issue(
+        client,
+        authorizer,
+        signers,
+        method,
+        params,
+        statement,
+        application,
+    );
+    wait_accepted(client, &issued, method)
+}
+/// Approve `statement` over the current root and hand the transaction to one
+/// validator, without waiting for what consensus does with it.
+pub fn issue(
+    client: &AvalancheRpcClient,
+    authorizer: &QuorumAuthorizer,
+    signers: &BTreeMap<String, defmi::governance::GovernanceSigner>,
+    method: &str,
     mut params: Value,
     statement: [u8; 32],
     application: bool,
@@ -174,7 +196,7 @@ pub fn submit(
         .unwrap();
     params["approval"] = approval_json(&quorum);
     params["expectedBeforeRoot"] = json!(hex::encode(before));
-    let issued = if application {
+    if application {
         rpc(
             client,
             "defmivm.issueApplication",
@@ -182,8 +204,7 @@ pub fn submit(
         )
     } else {
         rpc(client, method, params)
-    };
-    wait_accepted(client, &issued, method)
+    }
 }
 pub fn purpose_key(seed: u8) -> (PurposeKey, ed25519_dalek::SigningKey) {
     let signer = ed25519_dalek::SigningKey::from_bytes(&id(seed));

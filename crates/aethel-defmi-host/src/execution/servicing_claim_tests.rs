@@ -44,7 +44,7 @@ fn command(
     op: u8,
     action: ServicingAction,
     now: u64,
-) {
+) -> Result<(), String> {
     let cmd = ServicingCommand {
         operation_id: id(op),
         action,
@@ -58,7 +58,6 @@ fn command(
         cmd.statement().unwrap(),
         now,
     )
-    .unwrap();
 }
 pub(super) fn register(
     state: &mut State,
@@ -93,8 +92,9 @@ pub(super) fn register(
             due_proofs: vec![proof],
         },
         21,
-    );
-    command(state, auth, keys, 241, ServicingAction::Activate, 21);
+    )
+    .unwrap();
+    command(state, auth, keys, 241, ServicingAction::Activate, 21).unwrap();
 }
 pub(super) fn assess(
     state: &mut State,
@@ -119,23 +119,25 @@ pub(super) fn assess(
         &statement,
     )
     .unwrap();
-    command(
-        state,
-        auth,
-        keys,
-        243,
-        ServicingAction::Post {
-            receipt,
-            signature,
-            proof: prove_amount(
-                AmountPurpose::CreditorReceipt { statement },
-                60,
-                Scalar::from(17u64),
-            )
-            .unwrap(),
-        },
-        26,
+    let post = ServicingAction::Post {
+        receipt,
+        signature,
+        proof: prove_amount(
+            AmountPurpose::CreditorReceipt { statement },
+            60,
+            Scalar::from(17u64),
+        )
+        .unwrap(),
+    };
+    // A receipt is new work under the creditor's provider key. A suspended
+    // DeFMI participant's key authorizes none, and a receipt once counted is
+    // never taken back, so it is refused before it reaches the installment.
+    let mut suspended = super::aethel_tests::with_suspended_participant(state);
+    assert_eq!(
+        command(&mut suspended, auth, keys, 243, post.clone(), 26).unwrap_err(),
+        "Aethel references an inactive DeFMI participant"
     );
+    command(state, auth, keys, 243, post, 26).unwrap();
     let proof = prove_amount(
         AmountPurpose::Shortfall {
             terms: terms.digest().unwrap(),
@@ -161,7 +163,8 @@ pub(super) fn assess(
             }],
         },
         26,
-    );
+    )
+    .unwrap();
     state
         .servicing
         .current_assessment(state, terms.stream_id)

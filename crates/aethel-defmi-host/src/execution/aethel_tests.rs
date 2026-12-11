@@ -400,32 +400,53 @@ fn fund_guarantee(
         coverage_blinding,
     )
     .unwrap();
-    let consent = request
-        .owner_message(state.root(), coverage.compress().to_bytes(), id(85))
+    // Both consents name the parent root, so they are signed per ledger.
+    let fields = |ledger: &State| {
+        let consent = request
+            .owner_message(ledger.root(), coverage.compress().to_bytes(), id(85))
+            .unwrap();
+        let owner_signature = frost_sign(&owner_keys, &owner_public, &consent)
+            .serialize()
+            .unwrap();
+        let provider = ledger.aethel.provider(&id(83)).unwrap();
+        let provider_signature = aethel_provider_sdk::sign_provider_statement(
+            &provider_fixture::signer(provider_signer),
+            &provider.artifact_key,
+            &provider.provider_id,
+            &consent,
+        )
         .unwrap();
-    let owner_signature = frost_sign(&owner_keys, &owner_public, &consent)
-        .serialize()
-        .unwrap();
-    let provider = state.aethel.provider(&id(83)).unwrap();
-    let provider_signature = aethel_provider_sdk::sign_provider_statement(
-        &provider_fixture::signer(provider_signer),
-        &provider.artifact_key,
-        &provider.provider_id,
-        &consent,
-    )
-    .unwrap();
-    apply_fields(
-        state,
-        authorizer,
-        signers,
-        "defmivm.issueAethelGuaranteeFunding",
         vec![
             ("request", rpc_value(&request)),
             ("sourceProof", rpc_value(&source_proof)),
             ("coverageProof", rpc_value(&coverage_proof)),
             ("ownerSignature", json!(owner_signature)),
             ("providerSignature", json!(provider_signature)),
-        ],
+        ]
+    };
+    let method = "defmivm.issueAethelGuaranteeFunding";
+    // The guarantor's consent is new work under its provider key. A suspended
+    // DeFMI participant's key authorizes none, on this path as on the others.
+    let mut suspended = with_suspended_participant(state);
+    let refused_fields = fields(&suspended);
+    let refused = apply_fields(
+        &mut suspended,
+        authorizer,
+        signers,
+        method,
+        refused_fields,
+        statement,
+        25,
+    )
+    .unwrap_err();
+    assert_eq!(refused, "Aethel references an inactive DeFMI participant");
+    let accepted_fields = fields(state);
+    apply_fields(
+        state,
+        authorizer,
+        signers,
+        method,
+        accepted_fields,
         statement,
         25,
     )
@@ -464,6 +485,19 @@ pub(super) fn purpose_key(seed: u8) -> (PurposeKey, SigningKey) {
         },
         key,
     )
+}
+
+/// The ledger as a registry control command leaves it once the DeFMI
+/// participant behind every provider in these tests is suspended.
+pub(super) fn with_suspended_participant(state: &State) -> State {
+    let mut suspended = state.clone();
+    suspended
+        .participant_registry
+        .participants
+        .get_mut(&id_key(&id(6)))
+        .unwrap()
+        .status = ParticipantStatus::Suspended;
+    suspended
 }
 
 pub(super) fn base_state() -> (State, SigningKey) {

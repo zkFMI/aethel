@@ -176,6 +176,9 @@ fn only_the_contract_creditor_can_post_a_source_once() {
         sign_provider_statement, test_support, ProviderCapability, ProviderDefinition,
         ProviderStatus,
     };
+    use defmi::participant::{
+        ParticipantKeys, ParticipantRecord, ParticipantRole, ParticipantStatus, PurposeKey,
+    };
     use ed25519_dalek::SigningKey;
     let mut state = State::default();
     let book = book();
@@ -183,6 +186,36 @@ fn only_the_contract_creditor_can_post_a_source_once() {
     let creditor = book.terms.creditor_provider;
     let signing = SigningKey::from_bytes(&[37; 32]);
     let record = test_support::key_record(&signing, [17; 32], 1);
+    // The creditor's provider entry is the current quote-key epoch of its
+    // active DeFMI participant, as provider registration leaves it.
+    let quote = PurposeKey {
+        public_key: signing.verifying_key().to_bytes(),
+        pq_public_key: record.pq_public_key().unwrap().to_vec(),
+        epoch: 1,
+    };
+    state.participant_registry.participants.insert(
+        id_key(&[17; 32]),
+        ParticipantRecord {
+            participant_id: [17; 32],
+            legal_entity_credential_commitment: [18; 32],
+            credential_issuer_id: [19; 32],
+            credential_scheme_digest: [20; 32],
+            jurisdiction: "SG".into(),
+            roles: [ParticipantRole::Servicer].into_iter().collect(),
+            keys: ParticipantKeys {
+                admin: quote.clone(),
+                settlement: quote.clone(),
+                quote: quote.clone(),
+                mpc_input: quote.clone(),
+                emergency: quote,
+            },
+            policy_digest: [21; 32],
+            valid_from: 1,
+            valid_until: 900,
+            sequence: 0,
+            status: ParticipantStatus::Active,
+        },
+    );
     state.aethel.providers.insert(
         id_key(&creditor),
         ProviderDefinition {
@@ -240,6 +273,22 @@ fn only_the_contract_creditor_can_post_a_source_once() {
         signature,
         proof,
     };
+    // Once the participant has rotated its quote key, the key its provider
+    // entry still holds signs nothing new.
+    let mut rotated = state.clone();
+    rotated
+        .participant_registry
+        .participants
+        .get_mut(&id_key(&[17; 32]))
+        .unwrap()
+        .keys
+        .quote
+        .public_key = SigningKey::from_bytes(&[38; 32]).verifying_key().to_bytes();
+    assert_eq!(
+        apply(&mut rotated, signed.clone(), 106).unwrap_err(),
+        "Aethel provider no longer matches its active participant key epoch"
+    );
+    assert_eq!(rotated.servicing, original);
     apply(&mut state, signed.clone(), 106).unwrap();
     assert_eq!(
         state.servicing.books[&id_key(&stream)].cursors[0].paid,
