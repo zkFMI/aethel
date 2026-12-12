@@ -21,6 +21,7 @@ deccp-core.workspace = true
 dekyx-core.workspace = true
 defmi-avalanche-vm.workspace = true
 defmi.workspace = true
+zkfmi-crypto.workspace = true
 zkfmi-zk.workspace = true
 curve25519-dalek.workspace = true
 merlin.workspace = true

@@ -21,4 +21,10 @@ pub const METHODS: &[&str] = &[
     "defmivm.issueDeccpClearingBook",
     "defmivm.issueDeccpMember",
     "defmivm.issueDeccpGuaranteeFacility",
+    "defmivm.registerAethelPqcAccount",
+    "defmivm.registerAethelPqcGuaranteeCoverage",
+    "defmivm.issueAethelPqcGuaranteeFunding",
+    "defmivm.issueAethelPqcServicing",
+    "defmivm.issueAethelPqcGuaranteeClaim",
+    "defmivm.issueAethelPqcGuaranteeRefund",
 ];

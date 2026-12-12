@@ -12,10 +12,15 @@ use serde::{Deserialize, Serialize};
 use crate::state::State;
 
 mod claim_limit;
+pub mod pqc;
 mod proof;
 pub use claim_limit::{prove_claim_limit, verify_claim_limit, ClaimLimitProof, ClaimLimitWitness};
 use proof::{add, subtract};
-pub use proof::{prove_amount, verify_amount, AmountPurpose};
+pub use proof::{
+    pqc_amount_context, prove_amount, prove_amount_pqc, prove_funding_difference_pqc,
+    verify_amount, verify_amount_for_policy, verify_amount_pqc, verify_funding_difference_pqc,
+    AmountPurpose,
+};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -247,6 +252,32 @@ pub struct ClaimAllocation {
 }
 
 impl CollectionBook {
+    /// Policy-enforcing claim allocation: refuses classical Bulletproofs under `PqcMode::On`.
+    pub(crate) fn allocate_claim_for_policy(
+        &mut self,
+        policy: Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy>,
+        claim: &aethel_core::GuaranteeClaim,
+        allocations: &[ClaimAllocation],
+        total_limit_commitment: Commitment,
+        unused_limit_commitment: Commitment,
+        limit_proof: &ClaimLimitProof,
+    ) -> Result<Commitment, String> {
+        if let Some(active) = policy {
+            active
+                .require_proof_security(zkfmi_crypto::mode::ProofSecurity::Classical)
+                .map_err(|_| {
+                    "PqcMode::On refuses classical Bulletproof claim allocations".to_owned()
+                })?;
+        }
+        self.allocate_claim(
+            claim,
+            allocations,
+            total_limit_commitment,
+            unused_limit_commitment,
+            limit_proof,
+        )
+    }
+
     /// Reserve recovery against each proven installment. The caller commits
     /// these changes in the same candidate state as the accepted guarantee.
     pub(crate) fn allocate_claim(
@@ -463,7 +494,8 @@ pub(crate) fn apply(state: &mut State, action: ServicingAction, now: u64) -> Res
                 if account.sequence != 0 || account.asset_id != stream.state.settlement_asset_id {
                     return Err("collection requires a fresh account in the contract asset".into());
                 }
-                verify_amount(
+                verify_amount_for_policy(
+                    state.deployment_crypto_policy.as_ref(),
                     AmountPurpose::Due {
                         terms: digest,
                         installment: index as u64 + 1,
@@ -531,7 +563,8 @@ pub(crate) fn apply(state: &mut State, action: ServicingAction, now: u64) -> Res
             } else {
                 subtract(leg.before_commitment, leg.after_commitment)?
             };
-            verify_amount(
+            verify_amount_for_policy(
+                state.deployment_crypto_policy.as_ref(),
                 AmountPurpose::Movement {
                     terms: book.terms.digest()?,
                     installment,
@@ -584,7 +617,8 @@ pub(crate) fn apply(state: &mut State, action: ServicingAction, now: u64) -> Res
             crate::execution::current_provider(state, book.terms.creditor_provider, now)?
                 .verify_new_signature(&statement, &signature, now)
                 .map_err(|e| e.to_string())?;
-            verify_amount(
+            verify_amount_for_policy(
+                state.deployment_crypto_policy.as_ref(),
                 AmountPurpose::CreditorReceipt { statement },
                 receipt.amount,
                 &proof,
@@ -613,7 +647,8 @@ pub(crate) fn apply(state: &mut State, action: ServicingAction, now: u64) -> Res
             for witness in shortfalls {
                 let (row, cursor) = book.row(witness.installment)?;
                 let remaining = proof::shortfall_minus_one(row.due_commitment, cursor.paid)?;
-                verify_amount(
+                verify_amount_for_policy(
+                    state.deployment_crypto_policy.as_ref(),
                     AmountPurpose::Shortfall {
                         terms: book.terms.digest()?,
                         installment: witness.installment,

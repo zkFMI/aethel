@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 mod aethel;
 mod collateral;
 mod deccp;
+mod pqc;
 
 pub(crate) use aethel::current_provider;
 
@@ -64,6 +65,18 @@ pub(crate) fn execute(
         "defmivm.issueAethelGuaranteeFunding" => {
             collateral::fund(state, params, authorizer, timestamp)
         }
+        "defmivm.registerAethelPqcAccount" => {
+            collateral::register_pqc_account(state, params, authorizer)
+        }
+        "defmivm.registerAethelPqcGuaranteeCoverage" => {
+            collateral::register_pqc_guarantee_coverage(state, params, authorizer)
+        }
+        "defmivm.issueAethelPqcGuaranteeFunding" => pqc::fund_pqc(state, params, authorizer),
+        "defmivm.issueAethelPqcServicing" => {
+            pqc::servicing_pqc(state, params, authorizer, timestamp)
+        }
+        "defmivm.issueAethelPqcGuaranteeClaim" => pqc::claim_pqc(state, params, authorizer),
+        "defmivm.issueAethelPqcGuaranteeRefund" => pqc::refund_pqc(state, params, authorizer),
         "defmivm.issueAethelGuaranteeRefund" => {
             collateral::refund(state, params, authorizer, timestamp)
         }
