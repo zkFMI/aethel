@@ -194,9 +194,18 @@ impl State {
         }) {
             return Err("Aethel host cannot validate an unknown application namespace".into());
         }
+        let deccp = read::<deccp_core::ClearingSnapshot>(&ledger, CLEARING)?
+            .map(|snap| {
+                ClearingState::from_snapshot_for_policy(
+                    snap,
+                    ledger.deployment_crypto_policy.as_ref(),
+                )
+                .map_err(|e| format!("DeCCP clearing state policy/restore error: {e}"))
+            })
+            .transpose()?;
         let state = Self {
             aethel: read(&ledger, BOOK)?.unwrap_or_default(),
-            deccp: read(&ledger, CLEARING)?,
+            deccp,
             collateral: read(&ledger, COLLATERAL)?.unwrap_or_default(),
             servicing: read(&ledger, SERVICING)?.unwrap_or_default(),
             dekyx: read(&ledger, DEKYX)?.unwrap_or_default(),
@@ -335,6 +344,11 @@ impl State {
                 .book
                 .validate()
                 .map_err(|error| error.to_string())?;
+            deccp_core::ClearingBook::restore_authenticated_for_policy(
+                clearing.book.snapshot(),
+                self.ledger.deployment_crypto_policy.as_ref(),
+            )
+            .map_err(|error| format!("DeCCP clearing book policy mismatch: {error}"))?;
         }
         Ok(())
     }

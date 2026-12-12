@@ -15,6 +15,18 @@ pub struct ClearingState {
     pub book: ClearingBook,
 }
 
+impl ClearingState {
+    /// Policy-enforcing authenticated restore: refuses a clearing snapshot whose
+    /// `deployment_crypto_policy` disagrees with the outer ledger's policy.
+    pub fn from_snapshot_for_policy(
+        snapshot: ClearingSnapshot,
+        expected_policy: Option<&zkfmi_crypto::mode::DeploymentCryptoPolicy>,
+    ) -> Result<Self, DeCcpError> {
+        ClearingBook::restore_authenticated_for_policy(snapshot, expected_policy)
+            .map(|book| Self { book })
+    }
+}
+
 impl TryFrom<ClearingSnapshot> for ClearingState {
     type Error = DeCcpError;
 
