@@ -1,0 +1,23 @@
+[package]
+name = "aethel-rail-evm-stablecoin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Non-custodial EVM stablecoin SettlementRail for Aethel backed by DeCCP zero-TVL atomic settlement and hybrid PQ (Ed25519+ML-DSA-65) operator attestations"
+
+[dependencies]
+aethel-types.workspace = true
+aethel-core.workspace = true
+deccp-core.workspace = true
+deccp-evm-settlement.workspace = true
+zkfmi-crypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+aethel-provider-sdk = { workspace = true, features = ["test-support"] }
+ed25519-dalek.workspace = true
+rand_core.workspace = true

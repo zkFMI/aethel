@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/aethel-types", "crates/aethel-provider-sdk", "crates/aethel-core", "crates/aethel-tokenization", "crates/aethel-distribution", "crates/aethel-obligation-wallet", "crates/aethel-servicing", "crates/aethel-rail-attested", "crates/aethel-deccp", "crates/aethel-dekyx", "crates/aethel-zkpi", "crates/aethel-defmi-host", "crates/aethel"]
+members = ["crates/aethel-types", "crates/aethel-provider-sdk", "crates/aethel-core", "crates/aethel-tokenization", "crates/aethel-distribution", "crates/aethel-obligation-wallet", "crates/aethel-servicing", "crates/aethel-rail-attested", "crates/aethel-rail-evm-stablecoin", "crates/aethel-deccp", "crates/aethel-dekyx", "crates/aethel-zkpi", "crates/aethel-defmi-host", "crates/aethel"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,8 @@ license = "MIT"
 
 [workspace.dependencies]
 zkfmi-crypto = { git = "https://github.com/zkFMI/zkfmi-crypto.git", rev = "a7b96a43909fdf548fa935ea8f9cbee942b1a958" }
-deccp-core = { git = "https://github.com/zkFMI/deccp.git", rev = "5c170df4c504fe8efdb29a8a61e319aa4df9d6d2" }
+deccp-core = { git = "https://github.com/zkFMI/deccp.git", rev = "f28b9bde2fb5b15529386815c44e4216d6405c0c" }
+deccp-evm-settlement = { git = "https://github.com/zkFMI/deccp.git", rev = "f28b9bde2fb5b15529386815c44e4216d6405c0c" }
 dekyx-core = { git = "https://github.com/zkFMI/dekyx.git", rev = "1989f7602022e00c7d2695d0aaeff068e5c540ac" }
 defmi-avalanche-vm = { git = "https://github.com/zkFMI/defmi.git", rev = "6a3bea3d83ca8e784e2d19d15a7edd9998f539bd" }
 zkpi-defmi-sdk = { git = "https://github.com/zkFMI/defmi.git", rev = "6a3bea3d83ca8e784e2d19d15a7edd9998f539bd" }
@@ -53,6 +54,7 @@ aethel-types = { path = "crates/aethel-types" }
 aethel-provider-sdk = { path = "crates/aethel-provider-sdk" }
 aethel-core = { path = "crates/aethel-core" }
 aethel-rail-attested = { path = "crates/aethel-rail-attested" }
+aethel-rail-evm-stablecoin = { path = "crates/aethel-rail-evm-stablecoin" }
 aethel-tokenization = { path = "crates/aethel-tokenization" }
 aethel-distribution = { path = "crates/aethel-distribution" }
 aethel-obligation-wallet = { path = "crates/aethel-obligation-wallet" }
