@@ -682,7 +682,7 @@ dependencies = [
 [[package]]
 name = "deccp-core"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/deccp.git?rev=f28b9bde2fb5b15529386815c44e4216d6405c0c#f28b9bde2fb5b15529386815c44e4216d6405c0c"
+source = "git+https://github.com/zkFMI/deccp.git?rev=5559a63fa1487bfac2ea00343a755dfe7bd71e14#5559a63fa1487bfac2ea00343a755dfe7bd71e14"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -695,7 +695,7 @@ dependencies = [
 [[package]]
 name = "deccp-evm-settlement"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/deccp.git?rev=f28b9bde2fb5b15529386815c44e4216d6405c0c#f28b9bde2fb5b15529386815c44e4216d6405c0c"
+source = "git+https://github.com/zkFMI/deccp.git?rev=5559a63fa1487bfac2ea00343a755dfe7bd71e14#5559a63fa1487bfac2ea00343a755dfe7bd71e14"
 dependencies = [
  "deccp-core",
  "hex",

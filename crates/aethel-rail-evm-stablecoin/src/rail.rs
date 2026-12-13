@@ -1,4 +1,6 @@
-//! Live [`EvmStablecoinRail`] implementing [`aethel_core::SettlementRail`].
+//! Live [`EvmStablecoinRail`] implementing [`aethel_core::SettlementRail`]
+//! with atomic 2-phase validation-then-commit, full snapshot persistence /
+//! fail-closed restoration (`validate()`), and crash-safe book reconciliation.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +9,8 @@ use aethel_core::{
     SettlementRail,
 };
 use aethel_types::{
-    id_key, signed_time_has_arrived, Commitment, Identifier, RailId, SettlementEvidence, ZERO,
+    id_key, is_hex_id, signed_time_has_arrived, valid_time, Commitment, Identifier, RailId,
+    SettlementEvidence, ZERO,
 };
 use deccp_core::AuthoritySet;
 use deccp_evm_settlement::{
@@ -19,9 +22,10 @@ use zkfmi_crypto::{
 };
 
 use crate::records::{
-    EvmActionAttestation, EvmRailError, EvmSettledAction, EvmStablecoinWitness, HoldRecord,
-    HoldStatus, PqOperator, RecordHold, RecordReservation, RegisterPqOperator, ReservationRecord,
-    ReservationStatus,
+    EvmActionAttestation, EvmRailError, EvmSettledAction, EvmStablecoinRailSnapshot,
+    EvmStablecoinWitness, HoldRecord, HoldStatus, OperatorStatus, PqOperator, RecordHold,
+    RecordReservation, RegisterPqOperator, ReservationRecord, ReservationStatus,
+    SettlementSyncStatus, VerifiedOnChainProof,
 };
 
 pub struct EvmStablecoinRail<'a> {
@@ -34,6 +38,8 @@ pub struct EvmStablecoinRail<'a> {
     holds: BTreeMap<String, HoldRecord>,
     reservations: BTreeMap<String, ReservationRecord>,
     applied_actions: BTreeMap<String, EvmActionAttestation>,
+    verified_proofs: BTreeMap<String, VerifiedOnChainProof>,
+    sync_status: BTreeMap<String, SettlementSyncStatus>,
     used_operations: BTreeSet<String>,
 }
 
@@ -55,8 +61,135 @@ impl<'a> EvmStablecoinRail<'a> {
             holds: BTreeMap::new(),
             reservations: BTreeMap::new(),
             applied_actions: BTreeMap::new(),
+            verified_proofs: BTreeMap::new(),
+            sync_status: BTreeMap::new(),
             used_operations: BTreeSet::new(),
         })
+    }
+
+    /// Exports the complete persistent rail state separated from runtime deps.
+    pub fn snapshot(&self) -> EvmStablecoinRailSnapshot {
+        EvmStablecoinRailSnapshot {
+            spec: self.spec.clone(),
+            rail_id: self.rail_id,
+            asset_id: self.asset_id,
+            operators: self.operators.clone(),
+            holds: self.holds.clone(),
+            reservations: self.reservations.clone(),
+            applied_actions: self.applied_actions.clone(),
+            verified_proofs: self.verified_proofs.clone(),
+            sync_status: self.sync_status.clone(),
+            used_operations: self.used_operations.clone(),
+        }
+    }
+
+    /// Restores a rail from a persisted snapshot and fail-closed validates every
+    /// internal invariant and hybrid PQ signature before returning.
+    pub fn restore(
+        snapshot: EvmStablecoinRailSnapshot,
+        authorities: &'a AuthoritySet,
+        verifier: &'a EvmFinalityVerifier,
+    ) -> Result<Self, EvmRailError> {
+        let rail = Self {
+            spec: snapshot.spec,
+            rail_id: snapshot.rail_id,
+            asset_id: snapshot.asset_id,
+            authorities,
+            verifier,
+            operators: snapshot.operators,
+            holds: snapshot.holds,
+            reservations: snapshot.reservations,
+            applied_actions: snapshot.applied_actions,
+            verified_proofs: snapshot.verified_proofs,
+            sync_status: snapshot.sync_status,
+            used_operations: snapshot.used_operations,
+        };
+        rail.validate()?;
+        Ok(rail)
+    }
+
+    /// Structural and cryptographic integrity check of the rail state.
+    pub fn validate(&self) -> Result<(), EvmRailError> {
+        let expected_rail_id = self.spec.rail_id().map_err(|_| EvmRailError::InvalidSpec)?;
+        let expected_asset_id = self.spec.asset_id().map_err(|_| EvmRailError::InvalidSpec)?;
+        if self.rail_id != expected_rail_id || self.asset_id != expected_asset_id {
+            return Err(EvmRailError::InvalidSpec);
+        }
+        for (key, op) in &self.operators {
+            op.validate()?;
+            if key != &id_key(&op.operator_id) {
+                return Err(EvmRailError::InvalidRecord);
+            }
+        }
+        for (key, hold) in &self.holds {
+            if key != &id_key(&hold.hold_id)
+                || hold.asset_id != self.asset_id
+                || (hold.status == HoldStatus::Active) != hold.settlement_digest.is_none()
+                || hold
+                    .settlement_digest
+                    .is_some_and(|d| !self.applied_actions.contains_key(&id_key(&d)))
+            {
+                return Err(EvmRailError::InvalidRecord);
+            }
+        }
+        for (key, res) in &self.reservations {
+            if key != &id_key(&res.reservation_id) || res.asset_id != self.asset_id {
+                return Err(EvmRailError::InvalidRecord);
+            }
+        }
+        for (key, att) in &self.applied_actions {
+            let statement = att.statement()?;
+            if att.rail_id != self.rail_id {
+                return Err(EvmRailError::ForeignRail);
+            }
+            let op = self
+                .operators
+                .get(&id_key(&att.operator_id))
+                .ok_or(EvmRailError::UnknownOperator)?;
+            HybridVerifier
+                .verify_hybrid(
+                    KeyPurpose::Attestation,
+                    &op.key.public_key,
+                    &statement,
+                    &att.signature,
+                )
+                .map_err(|_| EvmRailError::InvalidSignature)?;
+            if !self.sync_status.contains_key(key) {
+                return Err(EvmRailError::InvalidRecord);
+            }
+            match &att.action {
+                EvmSettledAction::Release { .. } => {
+                    if key != &id_key(&statement) || self.verified_proofs.contains_key(key) {
+                        return Err(EvmRailError::InvalidRecord);
+                    }
+                }
+                EvmSettledAction::Issue { .. } | EvmSettledAction::Claim { .. } => {
+                    if key != &id_key(&att.evm_receipt_digest) {
+                        return Err(EvmRailError::InvalidRecord);
+                    }
+                    let proof = self
+                        .verified_proofs
+                        .get(key)
+                        .ok_or(EvmRailError::InvalidRecord)?;
+                    if proof.receipt_digest != att.evm_receipt_digest
+                        || proof.plan_digest != att.instruction_digest
+                        || Some(proof.pqc_conservation_digest) != att.proof_digest
+                    {
+                        return Err(EvmRailError::InvalidRecord);
+                    }
+                }
+            }
+        }
+        if self.sync_status.len() != self.applied_actions.len()
+            || self
+                .verified_proofs
+                .keys()
+                .any(|k| !self.applied_actions.contains_key(k))
+            || self.used_operations.iter().any(|op| !is_hex_id(op))
+        {
+            return Err(EvmRailError::InvalidRecord);
+        }
+        Ok(())
     }
 
     pub fn spec(&self) -> &StablecoinAssetSpec {
@@ -67,18 +200,99 @@ impl<'a> EvmStablecoinRail<'a> {
         self.asset_id
     }
 
+    pub fn hold(&self, hold_id: &Identifier) -> Option<&HoldRecord> {
+        self.holds.get(&id_key(hold_id))
+    }
+
+    pub fn reservation(&self, reservation_id: &Identifier) -> Option<&ReservationRecord> {
+        self.reservations.get(&id_key(reservation_id))
+    }
+
+    pub fn sync_status(&self, settlement_digest: &Commitment) -> Option<SettlementSyncStatus> {
+        self.sync_status.get(&id_key(settlement_digest)).copied()
+    }
+
+    /// Lists all applied rail actions not yet confirmed committed to `AethelBook`
+    /// so a host process can resume idempotently after a crash.
+    pub fn pending_book_reconciliations(&self) -> Vec<(Commitment, &EvmActionAttestation)> {
+        self.applied_actions
+            .iter()
+            .filter_map(|(k, att)| {
+                matches!(
+                    self.sync_status.get(k),
+                    Some(SettlementSyncStatus::AppliedToRailPendingBook)
+                )
+                .then(|| {
+                    let digest = match att.action {
+                        EvmSettledAction::Release { .. } => att.statement().unwrap_or(ZERO),
+                        EvmSettledAction::Issue { .. } | EvmSettledAction::Claim { .. } => {
+                            att.evm_receipt_digest
+                        }
+                    };
+                    (digest, att)
+                })
+            })
+            .collect()
+    }
+
+    /// Marks an already-applied rail settlement as reconciled with `AethelBook`
+    /// at `book_root`. Idempotent if re-called with the identical `book_root`.
+    pub fn reconcile_book_commit(
+        &mut self,
+        settlement_digest: &Commitment,
+        book_root: Commitment,
+        now: u64,
+    ) -> Result<(), EvmRailError> {
+        if *settlement_digest == ZERO || book_root == ZERO || !valid_time(now) {
+            return Err(EvmRailError::InvalidReconciliation);
+        }
+        let key = id_key(settlement_digest);
+        let status = self
+            .sync_status
+            .get_mut(&key)
+            .ok_or(EvmRailError::InvalidReconciliation)?;
+        match *status {
+            SettlementSyncStatus::AppliedToRailPendingBook => {
+                *status = SettlementSyncStatus::ReconciledWithBook {
+                    book_root,
+                    reconciled_at: now,
+                };
+                Ok(())
+            }
+            SettlementSyncStatus::ReconciledWithBook {
+                book_root: existing,
+                ..
+            } if existing == book_root => Ok(()),
+            SettlementSyncStatus::ReconciledWithBook { .. } => {
+                Err(EvmRailError::InvalidReconciliation)
+            }
+        }
+    }
+
     pub fn register_operator(
         &mut self,
         request: RegisterPqOperator,
     ) -> Result<Commitment, EvmRailError> {
+        // Phase 1: read-only validation
         let statement = request.statement()?;
         let key = id_key(&request.operator.operator_id);
         if self.operators.contains_key(&key) {
             return Err(EvmRailError::InvalidOperator);
         }
-        self.consume(&request.operation_id)?;
+        self.ensure_unused_operation(&request.operation_id)?;
+        // Phase 2: atomic commit
+        self.record_used_operation(&request.operation_id);
         self.operators.insert(key, request.operator);
         Ok(statement)
+    }
+
+    pub fn revoke_operator(&mut self, operator_id: &Identifier) -> Result<(), EvmRailError> {
+        let op = self
+            .operators
+            .get_mut(&id_key(operator_id))
+            .ok_or(EvmRailError::UnknownOperator)?;
+        op.status = OperatorStatus::Revoked;
+        Ok(())
     }
 
     pub fn record_hold(&mut self, request: RecordHold, now: u64) -> Result<Commitment, EvmRailError> {
@@ -88,7 +302,8 @@ impl<'a> EvmStablecoinRail<'a> {
         if self.holds.contains_key(&key) {
             return Err(EvmRailError::InvalidRecord);
         }
-        self.consume(&request.operation_id)?;
+        self.ensure_unused_operation(&request.operation_id)?;
+        self.record_used_operation(&request.operation_id);
         self.holds.insert(key, request.hold);
         Ok(statement)
     }
@@ -104,11 +319,15 @@ impl<'a> EvmStablecoinRail<'a> {
         if self.reservations.contains_key(&key) {
             return Err(EvmRailError::InvalidRecord);
         }
-        self.consume(&request.operation_id)?;
+        self.ensure_unused_operation(&request.operation_id)?;
+        self.record_used_operation(&request.operation_id);
         self.reservations.insert(key, request.reservation);
         Ok(statement)
     }
 
+    /// Atomically verifies the finalized EVM transaction and PQ operator
+    /// attestation, then commits state changes only after ALL checks succeed
+    /// (zero partial mutation on error).
     pub fn apply_onchain_settlement(
         &mut self,
         plan: &StablecoinSettlementPlan,
@@ -116,6 +335,7 @@ impl<'a> EvmStablecoinRail<'a> {
         attestation: EvmActionAttestation,
         now: u64,
     ) -> Result<VerifiedEvmSettlement, EvmRailError> {
+        // Phase 1: Pure read-only validation
         if matches!(attestation.action, EvmSettledAction::Release { .. }) {
             return Err(EvmRailError::InvalidRecord);
         }
@@ -127,6 +347,7 @@ impl<'a> EvmStablecoinRail<'a> {
             return Err(EvmRailError::InvalidRecord);
         }
         self.verify_operator(&attestation.operator_id, &statement, &attestation.signature, now)?;
+        self.ensure_unused_operation(&attestation.attestation_id)?;
 
         let verified = self
             .verifier
@@ -139,7 +360,7 @@ impl<'a> EvmStablecoinRail<'a> {
         if attestation.instruction_digest != plan_digest
             || attestation.evm_receipt_digest != verified.receipt.receipt_digest
             || attestation.proof_digest != Some(plan.pqc_conservation_digest)
-            || attestation.settled_at < verified.receipt.finalized_at
+            || attestation.settled_at < verified.included_at
         {
             return Err(EvmRailError::Mismatch);
         }
@@ -148,8 +369,8 @@ impl<'a> EvmStablecoinRail<'a> {
         if self.applied_actions.contains_key(&key) {
             return Err(EvmRailError::Replay);
         }
-        self.consume(&attestation.attestation_id)?;
 
+        // Pre-validate reservation / hold existence & state BEFORE mutating anything.
         match &attestation.action {
             EvmSettledAction::Issue {
                 reservation_id: Some(res_id),
@@ -157,12 +378,11 @@ impl<'a> EvmStablecoinRail<'a> {
             } => {
                 let res = self
                     .reservations
-                    .get_mut(&id_key(res_id))
+                    .get(&id_key(res_id))
                     .ok_or(EvmRailError::UnknownReservation)?;
                 if res.status != ReservationStatus::Active {
                     return Err(EvmRailError::ReservationUnavailable);
                 }
-                res.status = ReservationStatus::Settled;
             }
             EvmSettledAction::Issue {
                 reservation_id: None,
@@ -175,28 +395,68 @@ impl<'a> EvmStablecoinRail<'a> {
             } => {
                 let hold = self
                     .holds
-                    .get_mut(&id_key(hold_id))
+                    .get(&id_key(hold_id))
                     .ok_or(EvmRailError::UnknownHold)?;
                 if hold.status != HoldStatus::Active
                     || hold.coverage_commitment != *amount_commitment
                 {
                     return Err(EvmRailError::HoldUnavailable);
                 }
+            }
+            EvmSettledAction::Release { .. } => unreachable!(),
+        }
+
+        // Phase 2: Infallible atomic commit
+        match &attestation.action {
+            EvmSettledAction::Issue {
+                reservation_id: Some(res_id),
+                ..
+            } => {
+                self.reservations
+                    .get_mut(&id_key(res_id))
+                    .expect("validated above")
+                    .status = ReservationStatus::Settled;
+            }
+            EvmSettledAction::Issue {
+                reservation_id: None,
+                ..
+            } => {}
+            EvmSettledAction::Claim { hold_id, .. } => {
+                let hold = self.holds.get_mut(&id_key(hold_id)).expect("validated above");
                 hold.status = HoldStatus::Consumed;
                 hold.settlement_digest = Some(verified.receipt.receipt_digest);
             }
             EvmSettledAction::Release { .. } => unreachable!(),
         }
 
+        self.record_used_operation(&attestation.attestation_id);
+        self.verified_proofs.insert(
+            key.clone(),
+            VerifiedOnChainProof {
+                plan_digest,
+                pqc_conservation_digest: plan.pqc_conservation_digest,
+                receipt_digest: verified.receipt.receipt_digest,
+                tx_hash,
+                block_number: verified.block_number,
+                block_hash: verified.block_hash,
+                included_at: verified.included_at,
+                finalized_at: verified.receipt.finalized_at,
+            },
+        );
+        self.sync_status
+            .insert(key.clone(), SettlementSyncStatus::AppliedToRailPendingBook);
         self.applied_actions.insert(key, attestation);
         Ok(verified)
     }
 
+    /// Atomically applies an off-chain PQ-signed hold release (zero partial
+    /// mutation on error).
     pub fn apply_release(
         &mut self,
         attestation: EvmActionAttestation,
         now: u64,
     ) -> Result<Commitment, EvmRailError> {
+        // Phase 1: Pure read-only validation
         let EvmSettledAction::Release { hold_id, .. } = attestation.action else {
             return Err(EvmRailError::InvalidRecord);
         };
@@ -208,22 +468,41 @@ impl<'a> EvmStablecoinRail<'a> {
             return Err(EvmRailError::InvalidRecord);
         }
         self.verify_operator(&attestation.operator_id, &statement, &attestation.signature, now)?;
+        self.ensure_unused_operation(&attestation.attestation_id)?;
+
         let key = id_key(&statement);
         if self.applied_actions.contains_key(&key) {
             return Err(EvmRailError::Replay);
         }
-        self.consume(&attestation.attestation_id)?;
         let hold = self
             .holds
-            .get_mut(&id_key(&hold_id))
+            .get(&id_key(&hold_id))
             .ok_or(EvmRailError::UnknownHold)?;
         if hold.status != HoldStatus::Active {
             return Err(EvmRailError::HoldUnavailable);
         }
-        hold.status = HoldStatus::Released;
-        hold.settlement_digest = Some(statement);
+
+        // Phase 2: Infallible atomic commit
+        let hold_mut = self.holds.get_mut(&id_key(&hold_id)).expect("validated above");
+        hold_mut.status = HoldStatus::Released;
+        hold_mut.settlement_digest = Some(statement);
+        self.record_used_operation(&attestation.attestation_id);
+        self.sync_status
+            .insert(key.clone(), SettlementSyncStatus::AppliedToRailPendingBook);
         self.applied_actions.insert(key, attestation);
         Ok(statement)
+    }
+
+    /// Optional live RPC re-verification of an already-applied on-chain settlement.
+    pub fn reverify_applied_onchain_live(
+        &self,
+        plan: &StablecoinSettlementPlan,
+        tx_hash: [u8; 32],
+        now: u64,
+    ) -> Result<VerifiedEvmSettlement, EvmRailError> {
+        self.verifier
+            .verify_plan_settlement(self.authorities, plan, tx_hash, now)
+            .map_err(|e| EvmRailError::EvmVerification(e.to_string()))
     }
 
     fn verify_operator(
@@ -250,13 +529,20 @@ impl<'a> EvmStablecoinRail<'a> {
             .map_err(|_| EvmRailError::InvalidSignature)
     }
 
-    fn consume(&mut self, operation_id: &Identifier) -> Result<(), EvmRailError> {
-        if *operation_id == ZERO || !self.used_operations.insert(id_key(operation_id)) {
+    fn ensure_unused_operation(&self, operation_id: &Identifier) -> Result<(), EvmRailError> {
+        if *operation_id == ZERO || self.used_operations.contains(&id_key(operation_id)) {
             return Err(EvmRailError::Replay);
         }
         Ok(())
     }
 
+    fn record_used_operation(&mut self, operation_id: &Identifier) {
+        self.used_operations.insert(id_key(operation_id));
+    }
+
+    /// Verifies that the supplied witness matches the already-finalized,
+    /// persisted `VerifiedOnChainProof` and `applied_actions` record without
+    /// repeating redundant RPC quorum calls inside the same book transition.
     fn verify_applied_onchain(
         &self,
         evidence: &SettlementEvidence,
@@ -271,22 +557,29 @@ impl<'a> EvmStablecoinRail<'a> {
         {
             return Err(EvmRailError::ForeignRail);
         }
-        let verified = self
-            .verifier
-            .verify_plan_settlement(self.authorities, plan, tx_hash, now)
+        plan.validate(self.authorities, now)
             .map_err(|e| EvmRailError::EvmVerification(e.to_string()))?;
         let plan_digest = plan
             .plan_digest()
             .map_err(|e| EvmRailError::EvmVerification(e.to_string()))?;
-        if evidence.instruction_digest != plan_digest
-            || evidence.settlement_digest != verified.receipt.receipt_digest
+
+        let key = id_key(&evidence.settlement_digest);
+        let proof = self
+            .verified_proofs
+            .get(&key)
+            .ok_or(EvmRailError::Mismatch)?;
+        if proof.tx_hash != tx_hash
+            || proof.plan_digest != plan_digest
+            || proof.receipt_digest != evidence.settlement_digest
+            || proof.pqc_conservation_digest != plan.pqc_conservation_digest
+            || evidence.instruction_digest != plan_digest
             || evidence.proof_digest != Some(plan.pqc_conservation_digest)
         {
             return Err(EvmRailError::Mismatch);
         }
         let applied = self
             .applied_actions
-            .get(&id_key(&verified.receipt.receipt_digest))
+            .get(&key)
             .ok_or(EvmRailError::Mismatch)?;
         if applied != attestation {
             return Err(EvmRailError::Mismatch);

@@ -3,6 +3,7 @@
 //! guarantee claim after default, and off-chain PQ-signed hold release.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use aethel_core::{
     AethelBook, AethelError, CreditDecision, DefaultAttestation, FundingBacking, FundingQuote,
@@ -15,8 +16,9 @@ use aethel_core::{
 use aethel_provider_sdk::{test_support as provider_fixture, SignedArtifact};
 use aethel_rail_evm_stablecoin::{
     sign, EvmActionAttestation, EvmRailError, EvmSettledAction, EvmStablecoinRail,
-    EvmStablecoinWitness, HoldRecord, HoldStatus, OperatorStatus, PqOperator, RecordHold,
-    RecordReservation, RegisterPqOperator, ReservationRecord, ReservationStatus,
+    EvmStablecoinRailSnapshot, EvmStablecoinWitness, HoldRecord, HoldStatus, OperatorStatus,
+    PqOperator, RecordHold, RecordReservation, RegisterPqOperator, ReservationRecord,
+    ReservationStatus, SettlementSyncStatus,
 };
 use aethel_types::id_key;
 use deccp_core::{
@@ -88,6 +90,7 @@ struct StaticRpc {
     finalized: EvmBlockHeader,
     blocks: BTreeMap<u64, EvmBlockHeader>,
     receipts: BTreeMap<[u8; 32], EvmTxReceipt>,
+    receipt_queries: AtomicUsize,
 }
 
 impl EvmRpcEndpoint for StaticRpc {
@@ -114,6 +117,7 @@ impl EvmRpcEndpoint for StaticRpc {
         &self,
         tx_hash: [u8; 32],
     ) -> Result<Option<EvmTxReceipt>, EvmSettlementError> {
+        self.receipt_queries.fetch_add(1, Ordering::SeqCst);
         Ok(self.receipts.get(&tx_hash).cloned())
     }
 }
@@ -309,6 +313,7 @@ fn aethel_issuance_claim_and_release_over_evm_stablecoin_rail() {
         },
         blocks,
         receipts,
+        receipt_queries: AtomicUsize::new(0),
     };
     let quorum = MultiRpcQuorumClient::new(vec![Box::new(rpc)], 1).unwrap();
     let verifier = EvmFinalityVerifier::new(quorum, EvmFinalityPolicy::production_finalized(3));
@@ -536,10 +541,40 @@ fn aethel_issuance_claim_and_release_over_evm_stablecoin_rail() {
     sign_artifact(&mut quote, &signer(104));
     book.record_funding_quote(&rail, quote, now).unwrap();
 
-    // Finalized on-chain EVM issuance settlement
+    // H-03: Failed apply_onchain_settlement (unknown reservation) must NOT mutate
+    // rail state or poison `used_operations`, so retrying with valid state succeeds.
     let issue_verified = verifier
         .verify_plan_settlement(&authorities, &issue_plan, issue_tx, now + 60)
         .unwrap();
+    let snap_before_err = rail.snapshot();
+    let mut bad_res_att = EvmActionAttestation {
+        attestation_id: id(204),
+        operator_id: op_id,
+        rail_id: rail.rail_id(),
+        instruction_digest: issue_plan.plan_digest().unwrap(),
+        evm_receipt_digest: issue_verified.receipt.receipt_digest,
+        proof_digest: Some(issue_plan.pqc_conservation_digest),
+        action: EvmSettledAction::Issue {
+            issuance_id: id(91),
+            request_id: id(50),
+            series_id: id(34),
+            receivable_reference: id(92),
+            face_value_commitment: id(94),
+            owner_commitment: id(93),
+            reservation_id: Some(id(250)), // non-existent reservation
+        },
+        settled_at: now + 30,
+        signature: empty_sig(),
+    };
+    sign::action(&mut bad_res_att, &op_signer).unwrap();
+    assert_eq!(
+        rail.apply_onchain_settlement(&issue_plan, issue_tx, bad_res_att, now + 60)
+            .unwrap_err(),
+        EvmRailError::UnknownReservation
+    );
+    assert_eq!(rail.snapshot(), snap_before_err);
+
+    // Legitimate retry reusing attestation_id `id(204)` succeeds cleanly!
     let mut issue_att = EvmActionAttestation {
         attestation_id: id(204),
         operator_id: op_id,
@@ -562,6 +597,18 @@ fn aethel_issuance_claim_and_release_over_evm_stablecoin_rail() {
     sign::action(&mut issue_att, &op_signer).unwrap();
     rail.apply_onchain_settlement(&issue_plan, issue_tx, issue_att.clone(), now + 60)
         .unwrap();
+
+    // H-04 & H-05: Simulate crash after rail apply before AethelBook commit ->
+    // serialize snapshot -> restore -> verify pending_book_reconciliations -> resume book commit!
+    let raw_snapshot = serde_json::to_vec(&rail.snapshot()).unwrap();
+    let parsed_snapshot: EvmStablecoinRailSnapshot = serde_json::from_slice(&raw_snapshot).unwrap();
+    let mut rail = EvmStablecoinRail::restore(parsed_snapshot, &authorities, &verifier).unwrap();
+    rail.validate().unwrap();
+    assert_eq!(rail.pending_book_reconciliations().len(), 1);
+    assert_eq!(
+        rail.sync_status(&issue_verified.receipt.receipt_digest),
+        Some(SettlementSyncStatus::AppliedToRailPendingBook)
+    );
 
     let issuance = ReceivableIssuance {
         operation_id: id(90),
@@ -588,6 +635,21 @@ fn aethel_issuance_claim_and_release_over_evm_stablecoin_rail() {
     };
     book.issue_receivable(&rail, issuance, &issue_witness, now + 60)
         .unwrap();
+    let book_root_after_issue = book.root().unwrap();
+    rail.reconcile_book_commit(
+        &issue_verified.receipt.receipt_digest,
+        book_root_after_issue,
+        now + 61,
+    )
+    .unwrap();
+    assert!(rail.pending_book_reconciliations().is_empty());
+    assert_eq!(
+        rail.sync_status(&issue_verified.receipt.receipt_digest),
+        Some(SettlementSyncStatus::ReconciledWithBook {
+            book_root: book_root_after_issue,
+            reconciled_at: now + 61,
+        })
+    );
     assert_eq!(
         book.guarantees.get(&id_key(&id(61))).unwrap().status,
         GuaranteeStatus::Bound
@@ -769,7 +831,8 @@ fn aethel_issuance_claim_and_release_over_evm_stablecoin_rail() {
         GuaranteeStatus::Released
     );
 
-    // Replay of release on already-released hold must fail closed.
+    // Replay of release on already-released hold must fail closed without mutating state.
+    let snap_before_replay = rail.snapshot();
     let mut replay_att = EvmActionAttestation {
         attestation_id: id(208),
         operator_id: op_id,
@@ -788,5 +851,16 @@ fn aethel_issuance_claim_and_release_over_evm_stablecoin_rail() {
     assert_eq!(
         rail.apply_release(replay_att, now + 95).unwrap_err(),
         EvmRailError::HoldUnavailable
+    );
+    assert_eq!(rail.snapshot(), snap_before_replay);
+
+    // H-04: Tampering a persisted snapshot fails closed on restore().
+    let mut tampered_snap = rail.snapshot();
+    tampered_snap.rail_id = id(0xEE);
+    assert_eq!(
+        EvmStablecoinRail::restore(tampered_snap, &authorities, &verifier)
+            .err()
+            .unwrap(),
+        EvmRailError::InvalidSpec
     );
 }

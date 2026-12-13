@@ -7,7 +7,8 @@ mod records;
 
 pub use rail::EvmStablecoinRail;
 pub use records::{
-    sign, EvmActionAttestation, EvmRailError, EvmSettledAction, EvmStablecoinWitness, HoldRecord,
-    HoldStatus, OperatorStatus, PqOperator, RecordHold, RecordReservation, RegisterPqOperator,
-    ReservationRecord, ReservationStatus,
+    sign, EvmActionAttestation, EvmRailError, EvmSettledAction, EvmStablecoinRailSnapshot,
+    EvmStablecoinWitness, HoldRecord, HoldStatus, OperatorStatus, PqOperator, RecordHold,
+    RecordReservation, RegisterPqOperator, ReservationRecord, ReservationStatus,
+    SettlementSyncStatus, VerifiedOnChainProof,
 };

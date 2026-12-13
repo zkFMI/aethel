@@ -1,10 +1,12 @@
-//! Operator, hold, reservation, and action attestation records for the EVM
-//! stablecoin [`aethel_core::SettlementRail`].
+//! Operator, hold, reservation, reconciliation, and snapshot records for
+//! [`crate::EvmStablecoinRail`].
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use aethel_types::{
     digest, valid_time, valid_window, Commitment, Identifier, RailId, SettlementEvidence, ZERO,
 };
-use deccp_evm_settlement::StablecoinSettlementPlan;
+use deccp_evm_settlement::{StablecoinAssetSpec, StablecoinSettlementPlan};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zkfmi_crypto::{
@@ -30,7 +32,7 @@ pub enum EvmRailError {
     UnknownOperator,
     #[error("hybrid PQ operator signature is invalid")]
     InvalidSignature,
-    #[error("rail record is malformed")]
+    #[error("rail record or persisted snapshot is invalid")]
     InvalidRecord,
     #[error("operation was already applied")]
     Replay,
@@ -48,6 +50,8 @@ pub enum EvmRailError {
     BackingUnavailable,
     #[error("settlement witness does not match Aethel context")]
     Mismatch,
+    #[error("settlement is unknown or already reconciled with AethelBook")]
+    InvalidReconciliation,
     #[error("on-chain EVM finality verification failed: {0}")]
     EvmVerification(String),
 }
@@ -255,9 +259,6 @@ pub enum EvmSettledAction {
     },
 }
 
-/// Operator's hybrid PQ attestation binding an Aethel transition to either a
-/// finalized EVM stablecoin settlement (`Issue`/`Claim`) or an off-chain hold
-/// release (`Release`).
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EvmActionAttestation {
@@ -358,6 +359,56 @@ impl EvmActionAttestation {
             proof_digest: self.proof_digest,
         })
     }
+}
+
+/// Persisted cryptographic summary of an already-finalized EVM transaction
+/// verified by [`crate::EvmStablecoinRail::apply_onchain_settlement`].
+///
+/// Reused during `verify_issuance` / `verify_claim` and crash-recovery replay so
+/// a single workflow never repeats redundant RPC quorum passes.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VerifiedOnChainProof {
+    pub plan_digest: Commitment,
+    pub pqc_conservation_digest: Commitment,
+    pub receipt_digest: Commitment,
+    pub tx_hash: [u8; 32],
+    pub block_number: u64,
+    pub block_hash: [u8; 32],
+    pub included_at: u64,
+    pub finalized_at: u64,
+}
+
+/// Distributed crash-recovery reconciliation status between finalized EVM
+/// settlement, rail state, and `AethelBook`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "status")]
+pub enum SettlementSyncStatus {
+    /// Applied to the rail (and finalized on EVM for on-chain actions), awaiting
+    /// corresponding `AethelBook` commit & reconciliation confirmation.
+    AppliedToRailPendingBook,
+    /// Confirmed committed in `AethelBook` at `book_root`.
+    ReconciledWithBook {
+        book_root: Commitment,
+        reconciled_at: u64,
+    },
+}
+
+/// Serializable persistent state of [`crate::EvmStablecoinRail`], cleanly
+/// separated from runtime dependencies (`AuthoritySet`, `EvmFinalityVerifier`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EvmStablecoinRailSnapshot {
+    pub spec: StablecoinAssetSpec,
+    pub rail_id: RailId,
+    pub asset_id: Identifier,
+    pub operators: BTreeMap<String, PqOperator>,
+    pub holds: BTreeMap<String, HoldRecord>,
+    pub reservations: BTreeMap<String, ReservationRecord>,
+    pub applied_actions: BTreeMap<String, EvmActionAttestation>,
+    pub verified_proofs: BTreeMap<String, VerifiedOnChainProof>,
+    pub sync_status: BTreeMap<String, SettlementSyncStatus>,
+    pub used_operations: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug)]

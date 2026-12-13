@@ -9,8 +9,8 @@ license = "MIT"
 
 [workspace.dependencies]
 zkfmi-crypto = { git = "https://github.com/zkFMI/zkfmi-crypto.git", rev = "a7b96a43909fdf548fa935ea8f9cbee942b1a958" }
-deccp-core = { git = "https://github.com/zkFMI/deccp.git", rev = "f28b9bde2fb5b15529386815c44e4216d6405c0c" }
-deccp-evm-settlement = { git = "https://github.com/zkFMI/deccp.git", rev = "f28b9bde2fb5b15529386815c44e4216d6405c0c" }
+deccp-core = { git = "https://github.com/zkFMI/deccp.git", rev = "5559a63fa1487bfac2ea00343a755dfe7bd71e14" }
+deccp-evm-settlement = { git = "https://github.com/zkFMI/deccp.git", rev = "5559a63fa1487bfac2ea00343a755dfe7bd71e14" }
 dekyx-core = { git = "https://github.com/zkFMI/dekyx.git", rev = "1989f7602022e00c7d2695d0aaeff068e5c540ac" }
 defmi-avalanche-vm = { git = "https://github.com/zkFMI/defmi.git", rev = "6a3bea3d83ca8e784e2d19d15a7edd9998f539bd" }
 zkpi-defmi-sdk = { git = "https://github.com/zkFMI/defmi.git", rev = "6a3bea3d83ca8e784e2d19d15a7edd9998f539bd" }
