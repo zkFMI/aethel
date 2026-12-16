@@ -93,6 +93,10 @@ impl EvmRailStore {
     }
 
     pub fn save(&self, snapshot: &EvmStablecoinRailSnapshot) -> Result<(), String> {
+        let encoded = serde_json::to_vec(snapshot).map_err(|error| error.to_string())?;
+        if encoded.len() > MAX_SNAPSHOT_BYTES {
+            return Err("EVM rail snapshot exceeds size limit".into());
+        }
         let path = self.directory.join(SNAPSHOT_FILE);
         let temporary = path.with_extension("tmp");
         let mut file = OpenOptions::new()
@@ -103,7 +107,7 @@ impl EvmRailStore {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temporary)
             .map_err(|error| error.to_string())?;
-        file.write_all(&serde_json::to_vec(snapshot).map_err(|error| error.to_string())?)
+        file.write_all(&encoded)
             .and_then(|()| file.sync_all())
             .map_err(|error| error.to_string())?;
         fs::rename(temporary, path).map_err(|error| error.to_string())?;
@@ -134,6 +138,8 @@ impl EvmRailStore {
 pub struct EvmRailHostCoordinator<'a> {
     store: EvmRailStore,
     rail: EvmStablecoinRail<'a>,
+    authorities: &'a AuthoritySet,
+    verifier: &'a EvmFinalityVerifier,
 }
 
 impl<'a> EvmRailHostCoordinator<'a> {
@@ -147,7 +153,12 @@ impl<'a> EvmRailHostCoordinator<'a> {
         let rail =
             EvmStablecoinRail::new(spec, authorities, verifier).map_err(|e| e.to_string())?;
         store.save(&rail.snapshot())?;
-        Ok(Self { store, rail })
+        Ok(Self {
+            store,
+            rail,
+            authorities,
+            verifier,
+        })
     }
 
     pub fn open(
@@ -159,25 +170,42 @@ impl<'a> EvmRailHostCoordinator<'a> {
         let snapshot = store.load()?;
         let rail = EvmStablecoinRail::restore(snapshot, authorities, verifier)
             .map_err(|e| e.to_string())?;
-        Ok(Self { store, rail })
+        Ok(Self {
+            store,
+            rail,
+            authorities,
+            verifier,
+        })
     }
 
     pub fn rail(&self) -> &EvmStablecoinRail<'a> {
         &self.rail
     }
 
+    /// Executes `mutate` against a candidate rail clone, durably persists the
+    /// resulting snapshot, and only publishes the mutated rail into `self`
+    /// after `store.save()` succeeds (zero in-memory/on-disk divergence).
+    fn mutate_and_persist<T, E: std::fmt::Display>(
+        &mut self,
+        mutate: impl FnOnce(&mut EvmStablecoinRail<'a>) -> Result<T, E>,
+    ) -> Result<T, String> {
+        let mut candidate =
+            EvmStablecoinRail::restore(self.rail.snapshot(), self.authorities, self.verifier)
+                .map_err(|e| e.to_string())?;
+        let output = mutate(&mut candidate).map_err(|e| e.to_string())?;
+        self.store.save(&candidate.snapshot())?;
+        self.rail = candidate;
+        Ok(output)
+    }
+
     pub fn register_operator(&mut self, request: RegisterPqOperator) -> Result<(), String> {
-        self.rail
-            .register_operator(request)
-            .map_err(|e| e.to_string())?;
-        self.store.save(&self.rail.snapshot())
+        self.mutate_and_persist(|rail| rail.register_operator(request))
+            .map(|_| ())
     }
 
     pub fn record_hold(&mut self, request: RecordHold, now: u64) -> Result<(), String> {
-        self.rail
-            .record_hold(request, now)
-            .map_err(|e| e.to_string())?;
-        self.store.save(&self.rail.snapshot())
+        self.mutate_and_persist(|rail| rail.record_hold(request, now))
+            .map(|_| ())
     }
 
     pub fn record_reservation(
@@ -185,10 +213,8 @@ impl<'a> EvmRailHostCoordinator<'a> {
         request: RecordReservation,
         now: u64,
     ) -> Result<(), String> {
-        self.rail
-            .record_reservation(request, now)
-            .map_err(|e| e.to_string())?;
-        self.store.save(&self.rail.snapshot())
+        self.mutate_and_persist(|rail| rail.record_reservation(request, now))
+            .map(|_| ())
     }
 
     /// Applies an EVM-finalized settlement to the rail and durably persists the
@@ -200,12 +226,9 @@ impl<'a> EvmRailHostCoordinator<'a> {
         attestation: EvmActionAttestation,
         now: u64,
     ) -> Result<VerifiedEvmSettlement, String> {
-        let verified = self
-            .rail
-            .apply_onchain_settlement(plan, tx_hash, attestation, now)
-            .map_err(|e| e.to_string())?;
-        self.store.save(&self.rail.snapshot())?;
-        Ok(verified)
+        self.mutate_and_persist(|rail| {
+            rail.apply_onchain_settlement(plan, tx_hash, attestation, now)
+        })
     }
 
     /// Applies an off-chain PQ-signed hold release and durably persists the
@@ -215,75 +238,89 @@ impl<'a> EvmRailHostCoordinator<'a> {
         attestation: EvmActionAttestation,
         now: u64,
     ) -> Result<Commitment, String> {
-        let statement = self
-            .rail
-            .apply_release(attestation, now)
-            .map_err(|e| e.to_string())?;
-        self.store.save(&self.rail.snapshot())?;
-        Ok(statement)
+        self.mutate_and_persist(|rail| rail.apply_release(attestation, now))
     }
 
-    /// Commits a receivable issuance backed by an already-applied EVM rail
-    /// settlement into `book` and atomically marks the rail settlement
-    /// `ReconciledWithBook`.
-    pub fn commit_issuance(
+    /// Commits a receivable issuance into `book`, requires `persist_book` to
+    /// durably commit the updated `AethelBook` FIRST, and ONLY THEN marks the
+    /// rail settlement `ReconciledWithBook`. If `persist_book` fails, `book` is
+    /// left untouched and the rail stays `AppliedToRailPendingBook`.
+    pub fn commit_issuance<F>(
         &mut self,
         book: &mut AethelBook,
         issuance: ReceivableIssuance,
         witness: &EvmStablecoinWitness,
         now: u64,
-    ) -> Result<Commitment, String> {
+        persist_book: F,
+    ) -> Result<Commitment, String>
+    where
+        F: FnOnce(&AethelBook) -> Result<(), String>,
+    {
         let settlement_digest = issuance.evidence.settlement_digest;
-        let statement = book
+        let mut next_book = book.clone();
+        let statement = next_book
             .issue_receivable(&self.rail, issuance, witness, now)
             .map_err(|e| e.to_string())?;
-        let book_root = book.root().map_err(|e| e.to_string())?;
-        self.rail
-            .reconcile_book_commit(&settlement_digest, book_root, now)
-            .map_err(|e| e.to_string())?;
-        self.store.save(&self.rail.snapshot())?;
+        let book_root = next_book.root().map_err(|e| e.to_string())?;
+        persist_book(&next_book)?;
+        *book = next_book;
+        self.mutate_and_persist(|rail| {
+            rail.reconcile_book_commit(&settlement_digest, book_root, now)
+        })?;
         Ok(statement)
     }
 
-    /// Commits a guarantee claim backed by an already-applied EVM rail
-    /// settlement into `book` and marks the rail settlement reconciled.
-    pub fn commit_claim(
+    /// Commits a guarantee claim into `book`, persists `book` FIRST, and only
+    /// then marks the rail settlement `ReconciledWithBook`.
+    pub fn commit_claim<F>(
         &mut self,
         book: &mut AethelBook,
         claim: GuaranteeClaim,
         witness: &EvmStablecoinWitness,
         now: u64,
-    ) -> Result<Commitment, String> {
+        persist_book: F,
+    ) -> Result<Commitment, String>
+    where
+        F: FnOnce(&AethelBook) -> Result<(), String>,
+    {
         let settlement_digest = claim.evidence.settlement_digest;
-        let statement = book
+        let mut next_book = book.clone();
+        let statement = next_book
             .claim_guarantee(&self.rail, claim, witness, now)
             .map_err(|e| e.to_string())?;
-        let book_root = book.root().map_err(|e| e.to_string())?;
-        self.rail
-            .reconcile_book_commit(&settlement_digest, book_root, now)
-            .map_err(|e| e.to_string())?;
-        self.store.save(&self.rail.snapshot())?;
+        let book_root = next_book.root().map_err(|e| e.to_string())?;
+        persist_book(&next_book)?;
+        *book = next_book;
+        self.mutate_and_persist(|rail| {
+            rail.reconcile_book_commit(&settlement_digest, book_root, now)
+        })?;
         Ok(statement)
     }
 
-    /// Commits a guarantee release backed by an already-applied EVM rail
-    /// release attestation into `book` and marks the rail settlement reconciled.
-    pub fn commit_release(
+    /// Commits a guarantee release into `book`, persists `book` FIRST, and only
+    /// then marks the rail settlement `ReconciledWithBook`.
+    pub fn commit_release<F>(
         &mut self,
         book: &mut AethelBook,
         release: GuaranteeRelease,
         witness: &EvmStablecoinWitness,
         now: u64,
-    ) -> Result<Commitment, String> {
+        persist_book: F,
+    ) -> Result<Commitment, String>
+    where
+        F: FnOnce(&AethelBook) -> Result<(), String>,
+    {
         let settlement_digest = release.evidence.settlement_digest;
-        let statement = book
+        let mut next_book = book.clone();
+        let statement = next_book
             .release_guarantee(&self.rail, release, witness, now)
             .map_err(|e| e.to_string())?;
-        let book_root = book.root().map_err(|e| e.to_string())?;
-        self.rail
-            .reconcile_book_commit(&settlement_digest, book_root, now)
-            .map_err(|e| e.to_string())?;
-        self.store.save(&self.rail.snapshot())?;
+        let book_root = next_book.root().map_err(|e| e.to_string())?;
+        persist_book(&next_book)?;
+        *book = next_book;
+        self.mutate_and_persist(|rail| {
+            rail.reconcile_book_commit(&settlement_digest, book_root, now)
+        })?;
         Ok(statement)
     }
 
@@ -336,16 +373,19 @@ impl<'a> EvmRailHostCoordinator<'a> {
                     }),
             };
             if committed {
-                self.rail
-                    .reconcile_book_commit(&settlement_digest, book_root, now)
-                    .map_err(|e| e.to_string())?;
                 reconciled.push(settlement_digest);
             } else {
                 still_pending.push((settlement_digest, attestation));
             }
         }
         if !reconciled.is_empty() {
-            self.store.save(&self.rail.snapshot())?;
+            self.mutate_and_persist(|rail| -> Result<(), String> {
+                for settlement_digest in &reconciled {
+                    rail.reconcile_book_commit(settlement_digest, book_root, now)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })?;
         }
         Ok(EvmReconciliationReport {
             reconciled,
@@ -742,6 +782,19 @@ mod tests {
         };
         sign::action(&mut att, &op_signer).unwrap();
 
+        // Persist initial AethelBook to disk so every restart reloads from disk.
+        let book_path = dir.join("aethel-book.json");
+        let save_book = |b: &AethelBook| -> Result<(), String> {
+            fs::write(
+                &book_path,
+                serde_json::to_vec(b).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())
+        };
+        let load_book =
+            || -> AethelBook { serde_json::from_slice(&fs::read(&book_path).unwrap()).unwrap() };
+        save_book(&book).unwrap();
+
         // Phase 1: apply EVM settlement on rail and persist, then simulate crash BEFORE book commit!
         let applied = host
             .apply_onchain_settlement(&plan, tx_hash, att.clone(), now + 60)
@@ -752,8 +805,10 @@ mod tests {
             Some(SettlementSyncStatus::AppliedToRailPendingBook)
         );
         drop(host);
+        drop(book);
 
-        // Phase 2: restart host from disk and verify pending reconciliation is detected.
+        // Phase 2: restart host AND reload persisted book from disk; pending reconciliation detected.
+        let mut book = load_book();
         let mut recovered = EvmRailHostCoordinator::open(&dir, &authorities, &verifier).unwrap();
         let report_before = recovered
             .reconcile_pending_against_book(&book, now + 61)
@@ -762,7 +817,8 @@ mod tests {
         assert_eq!(report_before.still_pending.len(), 1);
         assert_eq!(report_before.still_pending[0].0, digest);
 
-        // Phase 3: commit the pending issuance to AethelBook using recovered rail.
+        // Phase 3: if persisting AethelBook fails, BOTH book and rail MUST stay untouched
+        // (rail MUST NOT advance to ReconciledWithBook!).
         let issuance = ReceivableIssuance {
             operation_id: id(90),
             issuance_id: id(91),
@@ -786,11 +842,26 @@ mod tests {
             tx_hash,
             attestation: att,
         };
+        assert!(recovered
+            .commit_issuance(&mut book, issuance.clone(), &witness, now + 60, |_| Err(
+                "simulated book persistence crash".into()
+            ))
+            .is_err());
+        assert!(book.issuances.is_empty());
+        assert_eq!(
+            recovered.rail().sync_status(&digest),
+            Some(SettlementSyncStatus::AppliedToRailPendingBook)
+        );
+
+        // Phase 4: commit issuance and persist book FIRST, then simulate crash BEFORE rail
+        // reconciliation by calling book + save_book directly, then restarting both.
         book.issue_receivable(recovered.rail(), issuance, &witness, now + 60)
             .unwrap();
-
-        // Simulate crash right after book commit BEFORE rail reconciliation!
+        save_book(&book).unwrap();
         drop(recovered);
+        drop(book);
+
+        let book = load_book();
         let mut restarted = EvmRailHostCoordinator::open(&dir, &authorities, &verifier).unwrap();
         let report_after = restarted
             .reconcile_pending_against_book(&book, now + 62)

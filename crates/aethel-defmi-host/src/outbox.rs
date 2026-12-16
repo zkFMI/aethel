@@ -306,11 +306,18 @@ impl Outbox {
                 if !prev_without_receipt && new_without_receipt {
                     // Do not downgrade a previously verified archival receipt to a pruned response.
                     preserve_previous_full_receipt = true;
-                } else if !prev_without_receipt && !new_without_receipt && previous != &receipt {
-                    return Err(
-                        "endpoint contradicts a previously accepted receipt; no resend performed"
-                            .into(),
-                    );
+                } else if !prev_without_receipt && !new_without_receipt {
+                    // Compare semantic AcceptedTransition fields rather than raw JSON so
+                    // VM upgrades that add `"receiptAvailable": true` do not trigger false
+                    // contradictions against receipts persisted by older VM versions.
+                    let prev_parsed = AcceptedTransition::parse(previous)?;
+                    let new_parsed = AcceptedTransition::parse(&receipt)?;
+                    if prev_parsed != new_parsed {
+                        return Err(
+                            "endpoint contradicts a previously accepted receipt; no resend performed"
+                                .into(),
+                        );
+                    }
                 }
             }
         }
@@ -366,6 +373,10 @@ impl Outbox {
 
     fn save(&self, record: &Record) -> Result<(), String> {
         record.envelope()?;
+        let encoded = serde_json::to_vec(record).map_err(|error| error.to_string())?;
+        if encoded.len() > 4 * 1024 * 1024 {
+            return Err("outbox record exceeds size limit".into());
+        }
         let path = self.path(&record.tx_id)?;
         let temporary = path.with_extension("tmp");
         let mut file = OpenOptions::new()
@@ -376,7 +387,7 @@ impl Outbox {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&temporary)
             .map_err(|error| error.to_string())?;
-        file.write_all(&serde_json::to_vec(record).map_err(|error| error.to_string())?)
+        file.write_all(&encoded)
             .and_then(|()| file.sync_all())
             .map_err(|error| error.to_string())?;
         fs::rename(temporary, path).map_err(|error| error.to_string())?;
@@ -557,6 +568,7 @@ mod tests {
         let sent = Arc::new(Mutex::new(0usize));
         let stage_bg = stage.clone();
         let sent_bg = sent.clone();
+        let full_accepted_bg = full_accepted.clone();
         let client = AvalancheRpcClient::with_transport(
             "http://127.0.0.1:1",
             Duration::from_secs(1),
@@ -573,7 +585,7 @@ mod tests {
                             0 => {
                                 json!({"status":"accepted", "txID":tx_id, "receiptAvailable":false})
                             }
-                            1 => full_accepted.clone(),
+                            1 => full_accepted_bg.clone(),
                             2 => {
                                 json!({"status":"accepted", "txID":tx_id, "receiptAvailable":false})
                             }
@@ -609,9 +621,33 @@ mod tests {
                 if receipt["status"] == "accepted" && receipt.get("blockID").is_some()
         ));
 
+        // 2b. Upgraded VM adding `"receiptAvailable": true` to the exact same
+        // accepted transition must NOT trigger a false contradiction.
+        let mut with_flag = full_accepted.clone();
+        with_flag["receiptAvailable"] = Value::Bool(true);
+        let client_upgrade = AvalancheRpcClient::with_transport(
+            "http://127.0.0.1:1",
+            Duration::from_secs(1),
+            true,
+            move |bytes, _| {
+                let request: Value = serde_json::from_slice(bytes).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "defmivm.network" => serde_json::to_value(network()).unwrap(),
+                    "defmivm.txStatus" => with_flag.clone(),
+                    _ => panic!("unexpected request"),
+                };
+                Ok(serde_json::to_vec(&json!({"id":request["id"],"result":result})).unwrap())
+            },
+        )
+        .unwrap();
+        let compatible = outbox
+            .reconcile(&client_upgrade, &record.tx_id, true)
+            .expect("adding receiptAvailable:true must be compatible");
+        assert_eq!(compatible.submission_attempts, 0);
+
         // 3. Subsequent pruned-node reply preserves the richer archival receipt.
         let preserved = outbox.reconcile(&client, &record.tx_id, true).unwrap();
-        assert_eq!(preserved.delivery, upgraded.delivery);
+        assert_eq!(preserved.delivery, compatible.delivery);
 
         // 4. Subsequent unknown reply contradicts accepted state -> fails closed without resend.
         assert!(outbox

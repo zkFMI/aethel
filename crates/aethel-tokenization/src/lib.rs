@@ -454,11 +454,13 @@ pub struct SupplyAccount {
 impl SupplyAccount {
     /// Units that exist on the ledger.
     pub fn outstanding(&self) -> u64 {
-        self.minted - self.burned
+        self.minted.saturating_sub(self.burned)
     }
 
-    fn committed_mint(&self) -> u64 {
-        self.pending_mint + self.minted
+    fn committed_mint(&self) -> Result<u64, TokenizationError> {
+        self.pending_mint
+            .checked_add(self.minted)
+            .ok_or(TokenizationError::ArithmeticOverflow)
     }
 }
 
@@ -645,7 +647,7 @@ impl TokenizationBook {
         self.check_tranche(&series, request.tranche_id)?;
         let account = self.account(&request.issuance_id)?;
         if account
-            .committed_mint()
+            .committed_mint()?
             .checked_add(request.units)
             .ok_or(TokenizationError::ArithmeticOverflow)?
             > account.authorized_units
@@ -658,7 +660,7 @@ impl TokenizationBook {
                 .map(|tranche| tranche.unit_cap)
                 .ok_or(TokenizationError::UnknownTranche)?;
             if self
-                .tranche_committed_mint(&series.token_series_id, &tranche_id)
+                .tranche_committed_mint(&series.token_series_id, &tranche_id)?
                 .checked_add(request.units)
                 .ok_or(TokenizationError::ArithmeticOverflow)?
                 > cap
@@ -710,7 +712,15 @@ impl TokenizationBook {
         }
         self.check_tranche(&series, request.tranche_id)?;
         let account = self.account(&request.issuance_id)?;
-        if account.pending_burn + request.units > account.minted - account.burned {
+        let next_pending_burn = account
+            .pending_burn
+            .checked_add(request.units)
+            .ok_or(TokenizationError::ArithmeticOverflow)?;
+        let available_to_burn = account
+            .minted
+            .checked_sub(account.burned)
+            .ok_or(TokenizationError::InvalidState)?;
+        if next_pending_burn > available_to_burn {
             return Err(TokenizationError::BurnExceedsSupply);
         }
         let intent = SupplyIntent {
@@ -828,15 +838,62 @@ impl TokenizationBook {
         Ok(())
     }
 
+    /// Marks a `Pending` intent as in-flight (`OutcomeUnknown`) so a host can
+    /// durably persist the book BEFORE invoking `AssetLedgerPort::apply_supply_intent`.
+    /// On restart after a crash during dispatch, `submit` / `reconcile_intent`
+    /// queries authoritative ledger status instead of double-submitting.
+    pub fn mark_submitting(
+        &mut self,
+        intent_id: &Identifier,
+    ) -> Result<SupplyIntent, TokenizationError> {
+        let key = id_key(intent_id);
+        let recorded = self
+            .intents
+            .get_mut(&key)
+            .ok_or(TokenizationError::UnknownIntent)?;
+        match &recorded.status {
+            IntentStatus::Pending => {
+                recorded.status = IntentStatus::OutcomeUnknown {
+                    detail: "submission in flight".into(),
+                };
+                Ok(recorded.intent.clone())
+            }
+            IntentStatus::OutcomeUnknown { .. } => Err(TokenizationError::IntentOutcomeUnknown),
+            IntentStatus::Applied { .. } => Err(TokenizationError::Replay),
+            IntentStatus::Rejected { .. } => Err(TokenizationError::IntentRejected),
+        }
+    }
+
     /// Hands a pending intent to the ledger and records what it returned.
     /// Re-submitting an applied intent returns its receipt without touching
     /// the ledger again; an indeterminate `OutcomeUnknown` keeps units reserved
     /// and reconciles via `query_intent_status` without blind resubmission.
+    ///
+    /// For crash-safe durable hosts, prefer [`Self::submit_durable`] which
+    /// invokes a persistence callback before the external ledger call leaves
+    /// the process.
     pub fn submit<P: AssetLedgerPort>(
         &mut self,
         intent_id: &Identifier,
         ledger: &mut P,
     ) -> Result<SupplyReceipt, TokenizationError> {
+        self.submit_durable(intent_id, ledger, |_| Ok(()))
+    }
+
+    /// Crash-safe submission: marks the intent `OutcomeUnknown` ("submission in
+    /// flight") and calls `persist_before_dispatch(self)` BEFORE invoking
+    /// `ledger.apply_supply_intent`. If the process crashes mid-dispatch, the
+    /// reloaded book starts in `OutcomeUnknown` and reconciles via
+    /// `query_intent_status` without double-submitting.
+    pub fn submit_durable<P: AssetLedgerPort, F>(
+        &mut self,
+        intent_id: &Identifier,
+        ledger: &mut P,
+        mut persist_before_dispatch: F,
+    ) -> Result<SupplyReceipt, TokenizationError>
+    where
+        F: FnMut(&Self) -> Result<(), TokenizationError>,
+    {
         let key = id_key(intent_id);
         let recorded = self
             .intents
@@ -848,6 +905,20 @@ impl TokenizationBook {
             IntentStatus::Rejected { .. } => return Err(TokenizationError::IntentRejected),
             IntentStatus::OutcomeUnknown { .. } => return self.reconcile_intent(intent_id, ledger),
             IntentStatus::Pending => {}
+        }
+        // Mark in-flight before persisting and dispatching so any crash/abort
+        // leaves the intent in OutcomeUnknown rather than Pending.
+        self.intents
+            .get_mut(&key)
+            .ok_or(TokenizationError::InvalidState)?
+            .status = IntentStatus::OutcomeUnknown {
+            detail: "submission in flight".into(),
+        };
+        if let Err(err) = persist_before_dispatch(self) {
+            if let Some(entry) = self.intents.get_mut(&key) {
+                entry.status = IntentStatus::Pending;
+            }
+            return Err(err);
         }
         let account_key = id_key(&recorded.intent.issuance_id);
         match ledger.apply_supply_intent(&recorded.intent) {
@@ -929,7 +1000,7 @@ impl TokenizationBook {
             (TokenSeriesStatus::Open, TokenSeriesStatus::Frozen)
             | (TokenSeriesStatus::Frozen, TokenSeriesStatus::Open) => true,
             (TokenSeriesStatus::Open | TokenSeriesStatus::Frozen, TokenSeriesStatus::Redeemed) => {
-                outstanding == 0 && self.pending_units(token_series_id) == 0
+                outstanding == 0 && self.pending_units(token_series_id)? == 0
             }
             _ => false,
         };
@@ -1009,24 +1080,44 @@ impl TokenizationBook {
                 (
                     SupplyChange::Mint { .. },
                     IntentStatus::Pending | IntentStatus::OutcomeUnknown { .. },
-                ) => account.pending_mint += units,
+                ) => {
+                    account.pending_mint = account
+                        .pending_mint
+                        .checked_add(units)
+                        .ok_or(TokenizationError::ArithmeticOverflow)?;
+                }
                 (SupplyChange::Mint { .. }, IntentStatus::Applied { .. }) => {
-                    account.minted += units
+                    account.minted = account
+                        .minted
+                        .checked_add(units)
+                        .ok_or(TokenizationError::ArithmeticOverflow)?;
                 }
                 (
                     SupplyChange::Burn { .. },
                     IntentStatus::Pending | IntentStatus::OutcomeUnknown { .. },
-                ) => account.pending_burn += units,
+                ) => {
+                    account.pending_burn = account
+                        .pending_burn
+                        .checked_add(units)
+                        .ok_or(TokenizationError::ArithmeticOverflow)?;
+                }
                 (SupplyChange::Burn { .. }, IntentStatus::Applied { .. }) => {
-                    account.burned += units
+                    account.burned = account
+                        .burned
+                        .checked_add(units)
+                        .ok_or(TokenizationError::ArithmeticOverflow)?;
                 }
                 (_, IntentStatus::Rejected { .. }) => {}
             }
         }
         for (key, account) in &expected {
+            let committed_burn = account
+                .burned
+                .checked_add(account.pending_burn)
+                .ok_or(TokenizationError::ArithmeticOverflow)?;
             if self.accounts.get(key) != Some(account)
-                || account.committed_mint() > account.authorized_units
-                || account.burned + account.pending_burn > account.minted
+                || account.committed_mint()? > account.authorized_units
+                || committed_burn > account.minted
             {
                 return Err(TokenizationError::InvalidState);
             }
@@ -1052,7 +1143,11 @@ impl TokenizationBook {
         }
     }
 
-    fn tranche_committed_mint(&self, token_series_id: &Identifier, tranche_id: &Identifier) -> u64 {
+    fn tranche_committed_mint(
+        &self,
+        token_series_id: &Identifier,
+        tranche_id: &Identifier,
+    ) -> Result<u64, TokenizationError> {
         self.intents
             .values()
             .filter(|recorded| {
@@ -1067,16 +1162,25 @@ impl TokenizationBook {
                 } if id == tranche_id => Some(*units),
                 _ => None,
             })
-            .sum()
+            .try_fold(0u64, |acc, units| {
+                acc.checked_add(units)
+                    .ok_or(TokenizationError::ArithmeticOverflow)
+            })
     }
 
-    fn pending_units(&self, token_series_id: &Identifier) -> u64 {
+    fn pending_units(&self, token_series_id: &Identifier) -> Result<u64, TokenizationError> {
         self.authorizations
             .values()
             .filter(|authorization| authorization.token_series_id == *token_series_id)
             .filter_map(|authorization| self.accounts.get(&id_key(&authorization.issuance_id)))
-            .map(|account| account.pending_mint + account.pending_burn)
-            .sum()
+            .try_fold(0u64, |acc, account| {
+                let both = account
+                    .pending_mint
+                    .checked_add(account.pending_burn)
+                    .ok_or(TokenizationError::ArithmeticOverflow)?;
+                acc.checked_add(both)
+                    .ok_or(TokenizationError::ArithmeticOverflow)
+            })
     }
 
     fn record_intent(&mut self, intent: SupplyIntent) -> Result<(), TokenizationError> {
