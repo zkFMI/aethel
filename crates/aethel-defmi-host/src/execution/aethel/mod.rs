@@ -652,8 +652,11 @@ pub(super) fn claim_guarantee(
 
 mod helpers;
 pub(crate) use helpers::current_provider;
-#[allow(unused_imports)]
-use helpers::*;
+use helpers::{
+    base64_field, confidential_subject_proof, consume_deccp_guarantee, deccp_binding, deccp_offer,
+    require_active_asset, require_active_participant, require_aethel_artifact_keys,
+    validate_issuance_provider_status, validate_provider_identity,
+};
 pub(in crate::execution) use helpers::{
     domain_field, ensure_global_operation_unused, record_global_operation,
     validate_provider_runtime,
