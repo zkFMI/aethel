@@ -328,7 +328,7 @@ checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
 [[package]]
 name = "avalanche-rpcchainvm-qomm"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/defmi.git?rev=7955e49dc27c022db2786680efca125329d8e2bf#7955e49dc27c022db2786680efca125329d8e2bf"
+source = "git+https://github.com/zkFMI/defmi.git?rev=347d0eb75cf0dfb14a0eecc062464261805cff6e#347d0eb75cf0dfb14a0eecc062464261805cff6e"
 dependencies = [
  "bytes",
  "prost",
@@ -718,7 +718,7 @@ dependencies = [
 [[package]]
 name = "deccp-core"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/deccp.git?rev=cf44b948ab0b7c15d8d28239ef23877979b2116d#cf44b948ab0b7c15d8d28239ef23877979b2116d"
+source = "git+https://github.com/zkFMI/deccp.git?rev=14859dbaf7e117ef1e9bb050bcab2362715cb29b#14859dbaf7e117ef1e9bb050bcab2362715cb29b"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -731,7 +731,7 @@ dependencies = [
 [[package]]
 name = "deccp-evm-settlement"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/deccp.git?rev=cf44b948ab0b7c15d8d28239ef23877979b2116d#cf44b948ab0b7c15d8d28239ef23877979b2116d"
+source = "git+https://github.com/zkFMI/deccp.git?rev=14859dbaf7e117ef1e9bb050bcab2362715cb29b#14859dbaf7e117ef1e9bb050bcab2362715cb29b"
 dependencies = [
  "deccp-core",
  "hex",
@@ -747,7 +747,7 @@ dependencies = [
 [[package]]
 name = "defmi"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/defmi.git?rev=7955e49dc27c022db2786680efca125329d8e2bf#7955e49dc27c022db2786680efca125329d8e2bf"
+source = "git+https://github.com/zkFMI/defmi.git?rev=347d0eb75cf0dfb14a0eecc062464261805cff6e#347d0eb75cf0dfb14a0eecc062464261805cff6e"
 dependencies = [
  "base64",
  "bulletproofs",
@@ -767,6 +767,7 @@ dependencies = [
  "triptych",
  "zeroize",
  "zkfmi-crypto",
+ "zkfmi-voleith",
  "zkfmi-zk",
  "zkpi",
  "zkpi-committee",
@@ -776,7 +777,7 @@ dependencies = [
 [[package]]
 name = "defmi-avalanche-vm"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/defmi.git?rev=7955e49dc27c022db2786680efca125329d8e2bf#7955e49dc27c022db2786680efca125329d8e2bf"
+source = "git+https://github.com/zkFMI/defmi.git?rev=347d0eb75cf0dfb14a0eecc062464261805cff6e#347d0eb75cf0dfb14a0eecc062464261805cff6e"
 dependencies = [
  "avalanche-rpcchainvm-qomm",
  "base64",
@@ -3402,7 +3403,7 @@ dependencies = [
 [[package]]
 name = "zkfmi-dsl"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/defmi.git?rev=7955e49dc27c022db2786680efca125329d8e2bf#7955e49dc27c022db2786680efca125329d8e2bf"
+source = "git+https://github.com/zkFMI/defmi.git?rev=347d0eb75cf0dfb14a0eecc062464261805cff6e#347d0eb75cf0dfb14a0eecc062464261805cff6e"
 dependencies = [
  "hex",
  "serde",
@@ -3491,7 +3492,7 @@ dependencies = [
 [[package]]
 name = "zkpi-defmi-sdk"
 version = "0.1.0"
-source = "git+https://github.com/zkFMI/defmi.git?rev=7955e49dc27c022db2786680efca125329d8e2bf#7955e49dc27c022db2786680efca125329d8e2bf"
+source = "git+https://github.com/zkFMI/defmi.git?rev=347d0eb75cf0dfb14a0eecc062464261805cff6e#347d0eb75cf0dfb14a0eecc062464261805cff6e"
 dependencies = [
  "base64",
  "curve25519-dalek",
