@@ -34,6 +34,19 @@ pub struct GuaranteeTrancheState {
     pub remaining_capacity: u128,
     /// Cumulative claims already paid by this guarantor (eligible for subrogation).
     pub paid_claims: u128,
+    /// Cumulative subrogation reimbursements already paid back to this guarantor
+    /// across prior late-recovery rounds (`reimbursed_claims <= paid_claims`).
+    #[serde(default)]
+    pub reimbursed_claims: u128,
+}
+
+impl GuaranteeTrancheState {
+    /// Unreimbursed subrogation claim balance still owed to this guarantor.
+    pub fn remaining_subrogation_claim(&self) -> Result<u128, AethelError> {
+        self.paid_claims
+            .checked_sub(self.reimbursed_claims)
+            .ok_or(AethelError::InvalidGuarantee)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -86,7 +99,10 @@ pub struct SubrogationWaterfallPlan {
 fn validate_tranches(tranches: &[GuaranteeTrancheState]) -> Result<(), AethelError> {
     let mut seen = BTreeSet::new();
     for t in tranches {
-        if t.guarantee_id == ZERO || t.guarantor_provider_id == ZERO || !seen.insert(t.guarantee_id)
+        if t.guarantee_id == ZERO
+            || t.guarantor_provider_id == ZERO
+            || t.reimbursed_claims > t.paid_claims
+            || !seen.insert(t.guarantee_id)
         {
             return Err(AethelError::InvalidGuarantee);
         }
@@ -308,13 +324,16 @@ pub fn allocate_subrogation_recovery(
         }
         let mut tier: Vec<&GuaranteeTrancheState> = tranches
             .iter()
-            .filter(|t| t.loss_layer == layer && t.paid_claims > 0)
+            .filter(|t| t.loss_layer == layer && t.paid_claims > t.reimbursed_claims)
             .collect();
         if tier.is_empty() {
             continue;
         }
         tier.sort_by_key(|t| t.guarantee_id);
-        let weights: Vec<u128> = tier.iter().map(|t| t.paid_claims).collect();
+        let weights: Vec<u128> = tier
+            .iter()
+            .map(|t| t.remaining_subrogation_claim())
+            .collect::<Result<Vec<_>, _>>()?;
         let tier_owed = weights.iter().try_fold(0_u128, |acc, &w| {
             acc.checked_add(w).ok_or(AethelError::ArithmeticOverflow)
         })?;
@@ -365,6 +384,7 @@ mod tests {
                 loss_layer: LossLayer::Excess,
                 remaining_capacity: 500,
                 paid_claims: 0,
+                reimbursed_claims: 0,
             },
             GuaranteeTrancheState {
                 guarantee_id: id(2),
@@ -372,6 +392,7 @@ mod tests {
                 loss_layer: LossLayer::FirstLoss,
                 remaining_capacity: 200,
                 paid_claims: 0,
+                reimbursed_claims: 0,
             },
             GuaranteeTrancheState {
                 guarantee_id: id(3),
@@ -379,6 +400,7 @@ mod tests {
                 loss_layer: LossLayer::PariPassu,
                 remaining_capacity: 100,
                 paid_claims: 0,
+                reimbursed_claims: 0,
             },
             GuaranteeTrancheState {
                 guarantee_id: id(4),
@@ -386,6 +408,7 @@ mod tests {
                 loss_layer: LossLayer::PariPassu,
                 remaining_capacity: 200,
                 paid_claims: 0,
+                reimbursed_claims: 0,
             },
         ];
 
@@ -433,6 +456,7 @@ mod tests {
                 loss_layer: LossLayer::FirstLoss,
                 remaining_capacity: 0,
                 paid_claims: 200,
+                reimbursed_claims: 0,
             },
             GuaranteeTrancheState {
                 guarantee_id: id(3),
@@ -440,6 +464,7 @@ mod tests {
                 loss_layer: LossLayer::PariPassu,
                 remaining_capacity: 0,
                 paid_claims: 100,
+                reimbursed_claims: 0,
             },
             GuaranteeTrancheState {
                 guarantee_id: id(4),
@@ -447,6 +472,7 @@ mod tests {
                 loss_layer: LossLayer::PariPassu,
                 remaining_capacity: 0,
                 paid_claims: 200,
+                reimbursed_claims: 0,
             },
             GuaranteeTrancheState {
                 guarantee_id: id(1),
@@ -454,6 +480,7 @@ mod tests {
                 loss_layer: LossLayer::Excess,
                 remaining_capacity: 0,
                 paid_claims: 500,
+                reimbursed_claims: 0,
             },
         ];
 
@@ -507,5 +534,92 @@ mod tests {
             .sum();
         assert_eq!(total_reimb, 1_000);
         assert_eq!(full_sub.borrower_surplus, 100);
+    }
+
+    #[test]
+    fn multi_round_subrogation_tracks_reimbursed_claims_without_overpaying() {
+        let mut tranches = vec![
+            GuaranteeTrancheState {
+                guarantee_id: id(1),
+                guarantor_provider_id: id(11),
+                loss_layer: LossLayer::Excess,
+                remaining_capacity: 0,
+                paid_claims: 500,
+                reimbursed_claims: 0,
+            },
+            GuaranteeTrancheState {
+                guarantee_id: id(2),
+                guarantor_provider_id: id(12),
+                loss_layer: LossLayer::FirstLoss,
+                remaining_capacity: 0,
+                paid_claims: 200,
+                reimbursed_claims: 0,
+            },
+        ];
+
+        // Round 1: 300 recovered -> Excess gets 300, leaving 200 owed to Excess.
+        let r1 = allocate_subrogation_recovery(
+            &tranches,
+            0,
+            300,
+            SubrogationPriority::CreditorMakeWholeFirst,
+        )
+        .unwrap();
+        assert_eq!(r1.guarantor_reimbursements.len(), 1);
+        assert_eq!(r1.guarantor_reimbursements[0].guarantee_id, id(1));
+        assert_eq!(r1.guarantor_reimbursements[0].reimbursement, 300);
+        tranches[0].reimbursed_claims += 300;
+
+        // Round 2: 350 recovered -> Excess gets remaining 200 (never overpaid!), FirstLoss gets 150.
+        let r2 = allocate_subrogation_recovery(
+            &tranches,
+            0,
+            350,
+            SubrogationPriority::CreditorMakeWholeFirst,
+        )
+        .unwrap();
+        assert_eq!(r2.guarantor_reimbursements.len(), 2);
+        assert_eq!(
+            (
+                r2.guarantor_reimbursements[0].guarantee_id,
+                r2.guarantor_reimbursements[0].reimbursement
+            ),
+            (id(1), 200)
+        );
+        assert_eq!(
+            (
+                r2.guarantor_reimbursements[1].guarantee_id,
+                r2.guarantor_reimbursements[1].reimbursement
+            ),
+            (id(2), 150)
+        );
+        assert_eq!(r2.borrower_surplus, 0);
+        tranches[0].reimbursed_claims += 200;
+        tranches[1].reimbursed_claims += 150;
+
+        // Round 3: 100 recovered -> FirstLoss gets remaining 50, borrower surplus gets 50.
+        let r3 = allocate_subrogation_recovery(
+            &tranches,
+            0,
+            100,
+            SubrogationPriority::CreditorMakeWholeFirst,
+        )
+        .unwrap();
+        assert_eq!(r3.guarantor_reimbursements.len(), 1);
+        assert_eq!(r3.guarantor_reimbursements[0].guarantee_id, id(2));
+        assert_eq!(r3.guarantor_reimbursements[0].reimbursement, 50);
+        assert_eq!(r3.borrower_surplus, 50);
+
+        // Over-reimbursed input state must be rejected.
+        tranches[0].reimbursed_claims = 501;
+        assert_eq!(
+            allocate_subrogation_recovery(
+                &tranches,
+                0,
+                10,
+                SubrogationPriority::CreditorMakeWholeFirst,
+            ),
+            Err(AethelError::InvalidGuarantee)
+        );
     }
 }

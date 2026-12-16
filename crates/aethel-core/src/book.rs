@@ -799,14 +799,15 @@ impl AethelBook {
             .get(&id_key(&claim.issuance_id))
             .ok_or(AethelError::UnknownIssuance)?;
         let series = self.series(&issuance.series_id)?;
-        // Enforce guarantee loss_layer seniority (FirstLoss -> PariPassu -> Excess):
-        // a more-senior guarantee bound to the same series cannot be drawn while a
-        // more-junior guarantee on that series remains Bound (unclaimed).
+        // Enforce guarantee loss_layer seniority (FirstLoss -> PariPassu -> Excess)
+        // among active (unexpired), Bound guarantees bound to the same issuance
+        // or sharing the same series when still unexpired at `now`.
         let target_rank = crate::waterfall::loss_layer_rank(guarantee.loss_layer);
         if self.guarantees.values().any(|other| {
             other.guarantee_id != guarantee.guarantee_id
                 && other.series_id == guarantee.series_id
                 && other.status == GuaranteeStatus::Bound
+                && other.valid_until >= now
                 && crate::waterfall::loss_layer_rank(other.loss_layer) < target_rank
         }) {
             return Err(AethelError::SeniorityViolation);

@@ -42,8 +42,10 @@ pub struct AethelRuntime;
 
 impl AethelRuntime {
     /// Synchronously validates and dry-runs an `aethel.v1` application command
-    /// against a cloned ledger state, returning predicted post-state roots in
-    /// milliseconds without mutating `ledger` or waiting for consensus slots.
+    /// against a cloned ledger state using the EXACT same VM pipeline
+    /// (`State::apply_with_application`, including `authorizer.at(timestamp)`,
+    /// PQC policy gates, and `validate_transition`), returning predicted
+    /// post-state roots in milliseconds without mutating `ledger`.
     pub fn preflight(
         &self,
         ledger: &LedgerState,
@@ -52,13 +54,17 @@ impl AethelRuntime {
         timestamp: u64,
     ) -> Result<PreflightOutcome, String> {
         let before_root = ledger.root();
+        let envelope = crate::transaction::TransactionEnvelope::new(
+            "defmivm.issueApplication",
+            Value::Object(params.clone()),
+        )?;
+        let tx_bytes = envelope.encode()?;
         let mut candidate = ledger.clone();
-        let statement = self.execute(&mut candidate, params, authorizer, timestamp)?;
-        self.validate_transition(ledger, &candidate)?;
+        let receipt = candidate.apply_with_application(&tx_bytes, authorizer, timestamp, self)?;
         let decoded = state::State::from_ledger(candidate.clone())?;
         let aethel_book_root = decoded.aethel.root().map_err(|e| e.to_string())?;
         Ok(PreflightOutcome {
-            statement,
+            statement: receipt.statement,
             before_root,
             after_root: candidate.root(),
             aethel_book_root,
