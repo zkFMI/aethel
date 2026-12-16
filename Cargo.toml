@@ -8,23 +8,23 @@ edition = "2021"
 license = "MIT"
 
 [workspace.dependencies]
-zkfmi-crypto = { git = "https://github.com/zkFMI/zkfmi-crypto.git", rev = "a7b96a43909fdf548fa935ea8f9cbee942b1a958" }
-deccp-core = { git = "https://github.com/zkFMI/deccp.git", rev = "5559a63fa1487bfac2ea00343a755dfe7bd71e14" }
-deccp-evm-settlement = { git = "https://github.com/zkFMI/deccp.git", rev = "5559a63fa1487bfac2ea00343a755dfe7bd71e14" }
-dekyx-core = { git = "https://github.com/zkFMI/dekyx.git", rev = "1989f7602022e00c7d2695d0aaeff068e5c540ac" }
-defmi-avalanche-vm = { git = "https://github.com/zkFMI/defmi.git", rev = "6a3bea3d83ca8e784e2d19d15a7edd9998f539bd" }
-zkpi-defmi-sdk = { git = "https://github.com/zkFMI/defmi.git", rev = "6a3bea3d83ca8e784e2d19d15a7edd9998f539bd" }
-defmi = { git = "https://github.com/zkFMI/defmi.git", rev = "6a3bea3d83ca8e784e2d19d15a7edd9998f539bd" }
-zkpi = { git = "https://github.com/zkFMI/zkpi.git", rev = "f690488e22b1ca3ca6eb9d6502b38e7ab97d1e04" }
-zkfmi-zk = { git = "https://github.com/zkFMI/zkpi.git", rev = "f690488e22b1ca3ca6eb9d6502b38e7ab97d1e04" }
-zkpi-proofs = { git = "https://github.com/zkFMI/zkpi.git", rev = "f690488e22b1ca3ca6eb9d6502b38e7ab97d1e04" }
-zkfmi-measure = { git = "https://github.com/zkFMI/zkpi.git", rev = "f690488e22b1ca3ca6eb9d6502b38e7ab97d1e04" }
-qomm-audit = { git = "https://github.com/zkFMI/zkpi.git", rev = "f690488e22b1ca3ca6eb9d6502b38e7ab97d1e04" }
-zkpi-committee = { git = "https://github.com/zkFMI/zkpi.git", rev = "f690488e22b1ca3ca6eb9d6502b38e7ab97d1e04" }
-qomm-mpc = { git = "https://github.com/zkFMI/zkpi.git", rev = "f690488e22b1ca3ca6eb9d6502b38e7ab97d1e04" }
-qomm-sim = { git = "https://github.com/zkFMI/zkpi.git", rev = "f690488e22b1ca3ca6eb9d6502b38e7ab97d1e04" }
-qomm-law = { git = "https://github.com/zkFMI/qomm.git", rev = "ddd4ade0f7c11fc76088086f3073305799e91fee" }
-qomm-dsl = { git = "https://github.com/zkFMI/zkpi.git", rev = "f690488e22b1ca3ca6eb9d6502b38e7ab97d1e04" }
+zkfmi-crypto = { git = "https://github.com/zkFMI/zkfmi-crypto.git", rev = "11f8d33a9ec932631616cf29eba56fd37536c1ad" }
+deccp-core = { git = "https://github.com/zkFMI/deccp.git", rev = "ffc30f39167b662ecbd57d27b51191ebeca0672b" }
+deccp-evm-settlement = { git = "https://github.com/zkFMI/deccp.git", rev = "ffc30f39167b662ecbd57d27b51191ebeca0672b" }
+dekyx-core = { git = "https://github.com/zkFMI/dekyx.git", rev = "fd532a0255d0ee496ebb4e751a8e924bc94ec97e" }
+defmi-avalanche-vm = { git = "https://github.com/zkFMI/defmi.git", rev = "bf35e08afa55c1a02f50a07f31257893dad9527e" }
+zkpi-defmi-sdk = { git = "https://github.com/zkFMI/defmi.git", rev = "bf35e08afa55c1a02f50a07f31257893dad9527e" }
+defmi = { git = "https://github.com/zkFMI/defmi.git", rev = "bf35e08afa55c1a02f50a07f31257893dad9527e" }
+zkpi = { git = "https://github.com/zkFMI/zkpi.git", rev = "05ef2a7e5a2d97368e8a812d3a34274363df64aa" }
+zkfmi-zk = { git = "https://github.com/zkFMI/zkpi.git", rev = "05ef2a7e5a2d97368e8a812d3a34274363df64aa" }
+zkpi-proofs = { git = "https://github.com/zkFMI/zkpi.git", rev = "05ef2a7e5a2d97368e8a812d3a34274363df64aa" }
+zkfmi-measure = { git = "https://github.com/zkFMI/zkpi.git", rev = "05ef2a7e5a2d97368e8a812d3a34274363df64aa" }
+qomm-audit = { git = "https://github.com/zkFMI/zkpi.git", rev = "05ef2a7e5a2d97368e8a812d3a34274363df64aa" }
+zkpi-committee = { git = "https://github.com/zkFMI/zkpi.git", rev = "05ef2a7e5a2d97368e8a812d3a34274363df64aa" }
+qomm-mpc = { git = "https://github.com/zkFMI/zkpi.git", rev = "05ef2a7e5a2d97368e8a812d3a34274363df64aa" }
+qomm-sim = { git = "https://github.com/zkFMI/zkpi.git", rev = "05ef2a7e5a2d97368e8a812d3a34274363df64aa" }
+qomm-law = { git = "https://github.com/zkFMI/qomm.git", rev = "1b1f1e35e02e275a6ff2cdbc76f7abad59f1012e" }
+qomm-dsl = { git = "https://github.com/zkFMI/zkpi.git", rev = "05ef2a7e5a2d97368e8a812d3a34274363df64aa" }
 # Audited by Quarkslab (2019, commissioned by Tari Labs, 30 man-days) together
 # with subtle and bulletproofs. 4.1.3 is the first release carrying the fix for
 # RUSTSEC-2024-0344, a timing leak LLVM introduced into Scalar::sub, so the

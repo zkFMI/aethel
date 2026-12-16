@@ -232,7 +232,13 @@ pub(super) fn refund_pqc(
     authorize(state, params, statement, authority)?;
     ensure_global_operation_unused(state, operation_id)?;
     let policy = state.deployment_crypto_policy.clone();
-    apply_pqc_refund(policy.as_ref(), &mut state.pqc, guarantee_id, new_bal, &bal_proof)?;
+    apply_pqc_refund(
+        policy.as_ref(),
+        &mut state.pqc,
+        guarantee_id,
+        new_bal,
+        &bal_proof,
+    )?;
     record_global_operation(state, operation_id, statement);
     Ok(statement)
 }

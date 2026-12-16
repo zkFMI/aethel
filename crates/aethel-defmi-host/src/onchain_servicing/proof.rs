@@ -258,8 +258,9 @@ pub fn verify_funding_difference_pqc(
         delta: CommittedValue::new(cov_ctx, coverage_comm),
         after: CommittedValue::new(rem_ctx, remaining_comm),
     };
-    verify_difference(DEFAULT_PQC_PROOF_LEVEL, &stmt, proof)
-        .map_err(|_| "PQC funding difference proof does not match ledger balance and coverage".to_owned())
+    verify_difference(DEFAULT_PQC_PROOF_LEVEL, &stmt, proof).map_err(|_| {
+        "PQC funding difference proof does not match ledger balance and coverage".to_owned()
+    })
 }
 
 /// Policy-enforcing guard: refuses classical Bulletproofs under `PqcMode::On`.
@@ -309,12 +310,16 @@ mod pqc_tests {
             deployment_id: "aethel-pqc-on-test".to_owned(),
             mode: PqcMode::On,
         };
-        let purpose = AmountPurpose::FundingCoverage { statement: [0x33; 32] };
+        let purpose = AmountPurpose::FundingCoverage {
+            statement: [0x33; 32],
+        };
         let opening = AmountOpening::generate(40_000).unwrap();
         let (comm, proof) = prove_amount_pqc(&policy, purpose, &opening).unwrap();
         verify_amount_pqc(&policy, purpose, comm, &proof).unwrap();
 
-        let wrong_purpose = AmountPurpose::FundingBalance { statement: [0x33; 32] };
+        let wrong_purpose = AmountPurpose::FundingBalance {
+            statement: [0x33; 32],
+        };
         assert!(verify_amount_pqc(&policy, wrong_purpose, comm, &proof).is_err());
 
         // Classical Bulletproofs must be refused when PqcMode::On is active.

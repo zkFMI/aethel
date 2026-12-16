@@ -1,16 +1,16 @@
 use super::*;
 use crate::onchain_servicing::{prove_amount_pqc, prove_funding_difference_pqc};
 use zkfmi_crypto::{
-    backend::MlDsa65Signer,
-    commitment::HashOpening,
-    suite::Version,
-    traits::Signer as _,
+    backend::MlDsa65Signer, commitment::HashOpening, suite::Version, traits::Signer as _,
 };
 
 fn clone_opening(value: u64) -> (AmountOpening, AmountOpening) {
     let salt = HashOpening::generate().unwrap();
     let copy = HashOpening::from_secret_bytes(*salt.secret_bytes());
-    (AmountOpening::new(value, salt), AmountOpening::new(value, copy))
+    (
+        AmountOpening::new(value, salt),
+        AmountOpening::new(value, copy),
+    )
 }
 
 fn clone_opening_3(value: u64) -> (AmountOpening, AmountOpening, AmountOpening) {

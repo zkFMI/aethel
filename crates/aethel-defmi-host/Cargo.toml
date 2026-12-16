@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
+default-run = "aethel-defmi-host"
 description = "Aethel-owned application runtime for the generic DeFMI consensus host"
 
 [dependencies]
@@ -32,6 +33,7 @@ hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+libc.workspace = true
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]

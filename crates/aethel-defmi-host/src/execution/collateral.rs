@@ -365,7 +365,14 @@ pub(super) fn settle(
         .books
         .get_mut(stream)
         .ok_or("guarantee collection requires registered on-chain repayment terms")?;
-    book.allocate_claim_for_policy(policy.as_ref(), claim, &allocations, cash.coverage, unused, &limit)?;
+    book.allocate_claim_for_policy(
+        policy.as_ref(),
+        claim,
+        &allocations,
+        cash.coverage,
+        unused,
+        &limit,
+    )?;
     let issuance = state
         .aethel
         .issuances
@@ -596,7 +603,9 @@ pub(super) fn register_pqc_account(
         HashCommitment(balance_comm),
         &balance_proof,
     )?;
-    state.pqc.register_owner_pq_key(account_handle, owner_pq_key);
+    state
+        .pqc
+        .register_owner_pq_key(account_handle, owner_pq_key);
     state.pqc.set_account_balance(account_handle, balance_comm);
     record_global_operation(state, operation_id, statement);
     Ok(statement)
@@ -652,7 +661,9 @@ pub(super) fn register_pqc_guarantee_coverage(
         HashCommitment(coverage_comm),
         &coverage_proof,
     )?;
-    state.pqc.set_guarantee_coverage(guarantee_id, coverage_comm);
+    state
+        .pqc
+        .set_guarantee_coverage(guarantee_id, coverage_comm);
     record_global_operation(state, operation_id, statement);
     Ok(statement)
 }
@@ -747,10 +758,7 @@ mod pqc_collateral_tests {
     use crate::state::PqcLedgerState;
     use serde_json::json;
     use zkfmi_crypto::{
-        backend::MlDsa65Signer,
-        pqc_proof::AmountOpening,
-        suite::Version,
-        traits::Signer as _,
+        backend::MlDsa65Signer, pqc_proof::AmountOpening, suite::Version, traits::Signer as _,
     };
 
     #[test]

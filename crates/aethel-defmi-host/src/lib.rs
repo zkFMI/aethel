@@ -15,6 +15,7 @@ pub mod incoming_payment;
 mod methods;
 pub mod note_assignment;
 pub mod onchain_servicing;
+pub mod outbox;
 pub mod rail;
 pub mod servicing_payment;
 pub mod state;

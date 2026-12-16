@@ -68,7 +68,12 @@ fn sign_artifact<A: SignedArtifact>(artifact: &mut A, key: &SigningKey) {
     .unwrap();
 }
 
-fn make_pq_key(participant: &str, key_id: &str, purpose: KeyPurpose, s: &HybridSigner) -> KeyRecord {
+fn make_pq_key(
+    participant: &str,
+    key_id: &str,
+    purpose: KeyPurpose,
+    s: &HybridSigner,
+) -> KeyRecord {
     KeyRecord {
         participant_id: ParticipantId::new(participant).unwrap(),
         key_id: KeyId::new(key_id).unwrap(),
@@ -184,8 +189,12 @@ fn make_plan_and_receipt(
         risk_debits: BTreeMap::new(),
         proposal_digest: id(cycle_tag + 3),
     };
-    let approval =
-        QuorumApproval::sign(authorities, proposal.proposal_digest, &[(id(1), gov_signer)]).unwrap();
+    let approval = QuorumApproval::sign(
+        authorities,
+        proposal.proposal_digest,
+        &[(id(1), gov_signer)],
+    )
+    .unwrap();
 
     let plan = StablecoinSettlementPlan::from_netting_proposal(
         id(70),

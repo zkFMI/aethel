@@ -6,15 +6,18 @@
 use aethel_types::{Commitment, Identifier, ZERO};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use zkfmi_crypto::pqc_proof::{
+    prove_balance, prove_difference, prove_range, BalanceWitness, DifferenceWitness,
+};
 use zkfmi_crypto::{
     backend::MlDsa65Verifier,
     commitment::HashCommitment,
     key::KeyPurpose,
     mode::{DeploymentCryptoPolicy, PqcMode, ProofSecurity},
     pqc_proof::{
-        prove_balance, prove_difference, prove_range, verify_balance, verify_difference,
-        verify_range, AmountOpening, BalanceStatement, BalanceWitness, CommittedValue,
-        DifferenceStatement, DifferenceWitness, RangeStatement, DEFAULT_PQC_PROOF_LEVEL,
+        verify_balance, verify_difference, verify_range, AmountOpening, BalanceStatement,
+        CommittedValue, DifferenceStatement, RangeStatement, DEFAULT_PQC_PROOF_LEVEL,
     },
     traits::Verifier as _,
 };
@@ -114,7 +117,11 @@ pub fn installment_shortfall_ctx(
     )
 }
 
-pub fn installment_unit_ctx(stream_id: &Identifier, installment: u64, evaluated_at: u64) -> [u8; 32] {
+pub fn installment_unit_ctx(
+    stream_id: &Identifier,
+    installment: u64,
+    evaluated_at: u64,
+) -> [u8; 32] {
     ctx_for(
         b"shortfall-unit-one",
         &[
@@ -175,7 +182,9 @@ fn to_64(bytes: &[u8], label: &str) -> Result<[u8; 64], String> {
         .map_err(|_| format!("{label} must be 64 bytes"))
 }
 
-fn require_pqc_on(policy: Option<&DeploymentCryptoPolicy>) -> Result<&DeploymentCryptoPolicy, String> {
+fn require_pqc_on(
+    policy: Option<&DeploymentCryptoPolicy>,
+) -> Result<&DeploymentCryptoPolicy, String> {
     let active = policy
         .filter(|p| p.mode == PqcMode::On)
         .ok_or("PQC servicing/funding operation requires a PqcMode::On deployment")?;
@@ -202,8 +211,14 @@ pub fn apply_pqc_funding(
     coverage_range_proof: &[u8],
     difference_proof: &[u8],
 ) -> Result<(), String> {
-    if guarantee_id == ZERO || stream_id == ZERO || source_handle == ZERO || beneficiary_handle == ZERO {
-        return Err("PQC funding requires non-zero guarantee, stream, source, and beneficiary ids".into());
+    if guarantee_id == ZERO
+        || stream_id == ZERO
+        || source_handle == ZERO
+        || beneficiary_handle == ZERO
+    {
+        return Err(
+            "PQC funding requires non-zero guarantee, stream, source, and beneficiary ids".into(),
+        );
     }
     let active = require_pqc_on(policy)?;
     let g_key = id_key(&guarantee_id);
@@ -223,9 +238,7 @@ pub fn apply_pqc_funding(
         .map_err(|_| "registered owner ML-DSA-65 signature invalid for PQC funding".to_owned())?;
 
     let seq = pqc.account_sequence(&source_handle);
-    let next_seq = seq
-        .checked_add(1)
-        .ok_or("PQC account sequence overflow")?;
+    let next_seq = seq.checked_add(1).ok_or("PQC account sequence overflow")?;
     let before_comm = pqc.account_balance(&source_handle)?;
     let coverage_comm = pqc.guarantee_coverage(&guarantee_id)?;
 
@@ -292,9 +305,7 @@ pub fn apply_pqc_refund(
         return Err("PQC funded guarantee is already settled or refunded".into());
     }
     let seq = pqc.account_sequence(&funded.source_handle);
-    let next_seq = seq
-        .checked_add(1)
-        .ok_or("PQC account sequence overflow")?;
+    let next_seq = seq.checked_add(1).ok_or("PQC account sequence overflow")?;
     let before_comm = pqc.account_balance(&funded.source_handle)?;
     let cov_comm = to_64(&funded.coverage_commitment, "coverage_commitment")?;
     let before_ctx = pqc_amount_context(AmountPurpose::AccountBalance {
@@ -500,7 +511,9 @@ pub fn apply_pqc_servicing(
                     &sig_msg,
                     &creditor_pq_signature,
                 )
-                .map_err(|_| "creditor ML-DSA-65 signature invalid for PQC payment posting".to_owned())?;
+                .map_err(|_| {
+                    "creditor ML-DSA-65 signature invalid for PQC payment posting".to_owned()
+                })?;
             let old_ctx = installment_paid_ctx(&stream_id, installment, row.paid_sequence);
             let pay_ctx = installment_payment_delta_ctx(&stream_id, installment, next_seq);
             let new_ctx = installment_paid_ctx(&stream_id, installment, next_seq);
@@ -653,7 +666,9 @@ pub fn apply_pqc_claim(
         return Err("PQC funded guarantee is already settled or refunded".into());
     }
     if funded.stream_id != stream_id || funded.beneficiary_handle != payee_handle {
-        return Err("PQC claim stream_id or payee_handle does not match the funded guarantee".into());
+        return Err(
+            "PQC claim stream_id or payee_handle does not match the funded guarantee".into(),
+        );
     }
     let book = pqc
         .servicing_books

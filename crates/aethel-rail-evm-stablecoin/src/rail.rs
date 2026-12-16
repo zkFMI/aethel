@@ -111,7 +111,10 @@ impl<'a> EvmStablecoinRail<'a> {
     /// Structural and cryptographic integrity check of the rail state.
     pub fn validate(&self) -> Result<(), EvmRailError> {
         let expected_rail_id = self.spec.rail_id().map_err(|_| EvmRailError::InvalidSpec)?;
-        let expected_asset_id = self.spec.asset_id().map_err(|_| EvmRailError::InvalidSpec)?;
+        let expected_asset_id = self
+            .spec
+            .asset_id()
+            .map_err(|_| EvmRailError::InvalidSpec)?;
         if self.rail_id != expected_rail_id || self.asset_id != expected_asset_id {
             return Err(EvmRailError::InvalidSpec);
         }
@@ -295,7 +298,11 @@ impl<'a> EvmStablecoinRail<'a> {
         Ok(())
     }
 
-    pub fn record_hold(&mut self, request: RecordHold, now: u64) -> Result<Commitment, EvmRailError> {
+    pub fn record_hold(
+        &mut self,
+        request: RecordHold,
+        now: u64,
+    ) -> Result<Commitment, EvmRailError> {
         let statement = request.statement(&self.asset_id)?;
         self.verify_operator(&request.operator_id, &statement, &request.signature, now)?;
         let key = id_key(&request.hold.hold_id);
@@ -346,7 +353,12 @@ impl<'a> EvmStablecoinRail<'a> {
         if !signed_time_has_arrived(attestation.settled_at, now) {
             return Err(EvmRailError::InvalidRecord);
         }
-        self.verify_operator(&attestation.operator_id, &statement, &attestation.signature, now)?;
+        self.verify_operator(
+            &attestation.operator_id,
+            &statement,
+            &attestation.signature,
+            now,
+        )?;
         self.ensure_unused_operation(&attestation.attestation_id)?;
 
         let verified = self
@@ -422,7 +434,10 @@ impl<'a> EvmStablecoinRail<'a> {
                 ..
             } => {}
             EvmSettledAction::Claim { hold_id, .. } => {
-                let hold = self.holds.get_mut(&id_key(hold_id)).expect("validated above");
+                let hold = self
+                    .holds
+                    .get_mut(&id_key(hold_id))
+                    .expect("validated above");
                 hold.status = HoldStatus::Consumed;
                 hold.settlement_digest = Some(verified.receipt.receipt_digest);
             }
@@ -467,7 +482,12 @@ impl<'a> EvmStablecoinRail<'a> {
         if !signed_time_has_arrived(attestation.settled_at, now) {
             return Err(EvmRailError::InvalidRecord);
         }
-        self.verify_operator(&attestation.operator_id, &statement, &attestation.signature, now)?;
+        self.verify_operator(
+            &attestation.operator_id,
+            &statement,
+            &attestation.signature,
+            now,
+        )?;
         self.ensure_unused_operation(&attestation.attestation_id)?;
 
         let key = id_key(&statement);
@@ -483,7 +503,10 @@ impl<'a> EvmStablecoinRail<'a> {
         }
 
         // Phase 2: Infallible atomic commit
-        let hold_mut = self.holds.get_mut(&id_key(&hold_id)).expect("validated above");
+        let hold_mut = self
+            .holds
+            .get_mut(&id_key(&hold_id))
+            .expect("validated above");
         hold_mut.status = HoldStatus::Released;
         hold_mut.settlement_digest = Some(statement);
         self.record_used_operation(&attestation.attestation_id);
