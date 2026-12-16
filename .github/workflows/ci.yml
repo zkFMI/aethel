@@ -23,3 +23,5 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run unit and integration tests
         run: cargo test --workspace --release --locked
+      - name: Run hybrid PQC tests
+        run: cargo test -p aethel-obligation-wallet -p aethel-provider-sdk --features aethel-obligation-wallet/hybrid,aethel-provider-sdk/hybrid --release --locked
