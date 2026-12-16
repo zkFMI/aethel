@@ -9,12 +9,12 @@ license = "MIT"
 
 [workspace.dependencies]
 zkfmi-crypto = { git = "https://github.com/zkFMI/zkfmi-crypto.git", rev = "11f8d33a9ec932631616cf29eba56fd37536c1ad" }
-deccp-core = { git = "https://github.com/zkFMI/deccp.git", rev = "0d745e386b28e794a4c643211870f259bfa90d1c" }
-deccp-evm-settlement = { git = "https://github.com/zkFMI/deccp.git", rev = "0d745e386b28e794a4c643211870f259bfa90d1c" }
+deccp-core = { git = "https://github.com/zkFMI/deccp.git", rev = "f5e540bb2f93454c940381c5be0cba2b69f77a47" }
+deccp-evm-settlement = { git = "https://github.com/zkFMI/deccp.git", rev = "f5e540bb2f93454c940381c5be0cba2b69f77a47" }
 dekyx-core = { git = "https://github.com/zkFMI/dekyx.git", rev = "c7b062e0b1fa1dd25a09d923bd1328979a67ee11" }
-defmi-avalanche-vm = { git = "https://github.com/zkFMI/defmi.git", rev = "144f868889330030f6a78595e21e414950839fc1" }
-zkpi-defmi-sdk = { git = "https://github.com/zkFMI/defmi.git", rev = "144f868889330030f6a78595e21e414950839fc1" }
-defmi = { git = "https://github.com/zkFMI/defmi.git", rev = "144f868889330030f6a78595e21e414950839fc1" }
+defmi-avalanche-vm = { git = "https://github.com/zkFMI/defmi.git", rev = "c1916f2b64637384cce3d06cca93bec841a074c0" }
+zkpi-defmi-sdk = { git = "https://github.com/zkFMI/defmi.git", rev = "c1916f2b64637384cce3d06cca93bec841a074c0" }
+defmi = { git = "https://github.com/zkFMI/defmi.git", rev = "c1916f2b64637384cce3d06cca93bec841a074c0" }
 zkpi = { git = "https://github.com/zkFMI/zkpi.git", rev = "16223fec0f054ef2f487509dc45ea39c7ffeff9e" }
 zkfmi-zk = { git = "https://github.com/zkFMI/zkpi.git", rev = "16223fec0f054ef2f487509dc45ea39c7ffeff9e" }
 zkpi-proofs = { git = "https://github.com/zkFMI/zkpi.git", rev = "16223fec0f054ef2f487509dc45ea39c7ffeff9e" }

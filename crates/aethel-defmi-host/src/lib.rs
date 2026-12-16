@@ -26,10 +26,51 @@ pub use methods::METHODS;
 pub use rail::{defmi_rail_id, DefmiRail, DefmiWitness};
 
 pub const APPLICATION_ID: &str = "aethel.v1";
+
+/// Result of a stateless synchronous preflight dry-run against an accepted
+/// DeFMI ledger snapshot without mutating canonical state or entering gossip.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreflightOutcome {
+    pub statement: [u8; 32],
+    pub before_root: [u8; 32],
+    pub after_root: [u8; 32],
+    pub aethel_book_root: [u8; 32],
+}
+
 #[derive(Default)]
 pub struct AethelRuntime;
 
+impl AethelRuntime {
+    /// Synchronously validates and dry-runs an `aethel.v1` application command
+    /// against a cloned ledger state, returning predicted post-state roots in
+    /// milliseconds without mutating `ledger` or waiting for consensus slots.
+    pub fn preflight(
+        &self,
+        ledger: &LedgerState,
+        params: &Map<String, Value>,
+        authorizer: &QuorumAuthorizer,
+        timestamp: u64,
+    ) -> Result<PreflightOutcome, String> {
+        let before_root = ledger.root();
+        let mut candidate = ledger.clone();
+        let statement = self.execute(&mut candidate, params, authorizer, timestamp)?;
+        self.validate_transition(ledger, &candidate)?;
+        let decoded = state::State::from_ledger(candidate.clone())?;
+        let aethel_book_root = decoded.aethel.root().map_err(|e| e.to_string())?;
+        Ok(PreflightOutcome {
+            statement,
+            before_root,
+            after_root: candidate.root(),
+            aethel_book_root,
+        })
+    }
+}
+
 impl ApplicationRuntime for AethelRuntime {
+    fn requires_accepted_state_admission(&self) -> bool {
+        true
+    }
+
     fn validate_state(&self, ledger: &LedgerState) -> Result<(), String> {
         state::State::from_ledger(ledger.clone()).map(|_| ())
     }
@@ -170,4 +211,47 @@ impl ApplicationRuntime for AethelRuntime {
 
 pub fn vm() -> QommVm {
     QommVm::with_application(Arc::new(AethelRuntime))
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+
+    #[test]
+    fn preflight_rejects_invalid_command_synchronously_without_mutating_ledger() {
+        let runtime = AethelRuntime;
+        assert!(runtime.requires_accepted_state_admission());
+        let ledger = LedgerState::default();
+        let before_root = ledger.root();
+        let signer = zkfmi_crypto::hybrid::signature::HybridSigner::generate().unwrap();
+        let key = zkfmi_crypto::key::KeyRecord {
+            participant_id: zkfmi_crypto::key::ParticipantId::new("node-1").unwrap(),
+            key_id: zkfmi_crypto::key::KeyId::new("k1").unwrap(),
+            suite: zkfmi_crypto::suite::Suite::new(zkfmi_crypto::suite::SuiteId::Ed25519MlDsa65),
+            key_version: 1,
+            purpose: zkfmi_crypto::key::KeyPurpose::Governance,
+            public_key: zkfmi_crypto::traits::Signer::public_key(&signer),
+            not_before: 1,
+            not_after: 10_000,
+            revoked_at: None,
+            rotation_proof: None,
+            dekyx_binding: None,
+        };
+        let mut members = std::collections::BTreeMap::new();
+        members.insert("node-1".to_string(), key);
+        let auth = QuorumAuthorizer::new(members, 1, 1, "aethel-preflight-test").unwrap();
+        let mut bad_params = Map::new();
+        bad_params.insert("application".into(), Value::String(APPLICATION_ID.into()));
+        bad_params.insert(
+            "method".into(),
+            Value::String("defmivm.unknownMethod".into()),
+        );
+        bad_params.insert("params".into(), Value::Object(Map::new()));
+
+        let err = runtime
+            .preflight(&ledger, &bad_params, &auth, 100)
+            .expect_err("invalid method must be rejected synchronously");
+        assert!(!err.is_empty());
+        assert_eq!(ledger.root(), before_root);
+    }
 }

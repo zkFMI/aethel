@@ -799,6 +799,18 @@ impl AethelBook {
             .get(&id_key(&claim.issuance_id))
             .ok_or(AethelError::UnknownIssuance)?;
         let series = self.series(&issuance.series_id)?;
+        // Enforce guarantee loss_layer seniority (FirstLoss -> PariPassu -> Excess):
+        // a more-senior guarantee bound to the same series cannot be drawn while a
+        // more-junior guarantee on that series remains Bound (unclaimed).
+        let target_rank = crate::waterfall::loss_layer_rank(guarantee.loss_layer);
+        if self.guarantees.values().any(|other| {
+            other.guarantee_id != guarantee.guarantee_id
+                && other.series_id == guarantee.series_id
+                && other.status == GuaranteeStatus::Bound
+                && crate::waterfall::loss_layer_rank(other.loss_layer) < target_rank
+        }) {
+            return Err(AethelError::SeniorityViolation);
+        }
         let default = self
             .default_attestations
             .get(&id_key(&claim.default_attestation_id))
@@ -1593,6 +1605,8 @@ pub enum AethelError {
     UnknownDefaultAttestation,
     #[error("guarantee claim is invalid")]
     InvalidGuaranteeClaim,
+    #[error("guarantee claim violates loss_layer seniority (junior tranche still bound)")]
+    SeniorityViolation,
     #[error("operation, nonce, or nullifier was already used")]
     Replay,
     #[error("arithmetic overflow")]

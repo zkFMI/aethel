@@ -26,6 +26,7 @@ mod book;
 pub mod ports;
 mod receivable;
 mod subject;
+pub mod waterfall;
 
 pub use book::{AethelBook, AethelError, RegisteredStream};
 pub use ports::{
@@ -33,6 +34,11 @@ pub use ports::{
     QualificationPort, ReleaseContext, SettlementRail,
 };
 pub use subject::{ConfidentialArtifact, ConfidentialSubjectBinding};
+pub use waterfall::{
+    allocate_loss_waterfall, allocate_subrogation_recovery, loss_layer_rank,
+    verify_claim_respects_seniority, ClaimDrawAllocation, GuaranteeTrancheState,
+    LossAllocationPlan, SubrogationPayout, SubrogationPriority, SubrogationWaterfallPlan,
+};
 
 /// The provider contract and the shared primitives, re-exported whole for
 /// callers that want to name the crate boundary explicitly.

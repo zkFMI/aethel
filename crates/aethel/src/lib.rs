@@ -36,9 +36,11 @@ pub use aethel_types as types;
 /// The names a host adapter needs most often.
 pub mod prelude {
     pub use aethel_core::{
-        AethelBook, AethelError, ConfidentialArtifact, GuaranteeClaim, QualificationPort,
-        ReceivableIssuance, ReceivableSeries, ReceivableStatus, RegisterSeries, RegisteredStream,
-        SeriesPolicy, SettlementRail,
+        allocate_loss_waterfall, allocate_subrogation_recovery, verify_claim_respects_seniority,
+        AethelBook, AethelError, ClaimDrawAllocation, ConfidentialArtifact, GuaranteeClaim,
+        GuaranteeTrancheState, LossAllocationPlan, QualificationPort, ReceivableIssuance,
+        ReceivableSeries, ReceivableStatus, RegisterSeries, RegisteredStream, SeriesPolicy,
+        SettlementRail, SubrogationPayout, SubrogationPriority, SubrogationWaterfallPlan,
     };
     pub use aethel_distribution::{
         CirculationRequest, DistributionBook, DistributionError, SettlementContext,
