@@ -636,6 +636,7 @@ pub fn apply_pqc_servicing(
 /// - verifies `paid + claim + debt_remainder == due` (so `claim <= remaining_debt`,
 ///   binding the claim ceiling strictly to the assessed missed installment!)
 /// - verifies `payee_before + claim == payee_after` and updates payee balance atomically.
+///
 /// Uses `operation_id` (not `statement`) for commitment contexts so callers can compute
 /// commitments before deriving the quorum approval `statement` with zero circularity.
 #[allow(clippy::too_many_arguments)]

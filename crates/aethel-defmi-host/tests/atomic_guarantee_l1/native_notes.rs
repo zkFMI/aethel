@@ -171,7 +171,7 @@ where
         [0; 32],
         output_lock,
         &source.opening,
-        &[(change_wallet.address.clone(), source.opening.value)],
+        &[(change_wallet.address, source.opening.value)],
         intent,
         rng,
     )?;

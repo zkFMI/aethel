@@ -10,6 +10,7 @@ use serde_json::{Map, Value};
 
 mod clearing_state;
 pub mod collateral;
+pub mod evm_rail;
 mod execution;
 pub mod incoming_payment;
 mod methods;

@@ -59,9 +59,9 @@ pub mod prelude {
         ServicingTerms,
     };
     pub use aethel_tokenization::{
-        AssetLedgerPort, BurnRequest, IssuanceAuthorization, MintRequest, RegisterTokenSeries,
-        SupplyIntent, SupplyReceipt, TokenSeries, TokenizationBook, TokenizationError,
-        TransferRestriction,
+        AssetLedgerPort, BurnRequest, IssuanceAuthorization, LedgerApplyOutcome,
+        LedgerIntentStatus, MintRequest, RegisterTokenSeries, SupplyIntent, SupplyReceipt,
+        TokenSeries, TokenizationBook, TokenizationError, TransferRestriction,
     };
     pub use aethel_types::{
         Commitment, FundingBacking, GuaranteeAuthority, GuaranteeBacking, Identifier,

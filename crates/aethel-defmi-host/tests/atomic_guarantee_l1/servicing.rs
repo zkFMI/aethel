@@ -173,8 +173,8 @@ fn refused_while_suspended(
         };
         submit(
             client,
-            &authorizer,
-            &keys,
+            authorizer,
+            keys,
             "defmivm.issueParticipantControl",
             json!({"control":{
                 "operationID":hex::encode(request.operation_id),

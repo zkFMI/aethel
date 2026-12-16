@@ -384,21 +384,52 @@ pub struct LedgerRejection {
     pub rejected_at: u64,
 }
 
+/// Outcome returned by [`AssetLedgerPort::apply_supply_intent`].
+///
+/// Distinguishes an authoritative ledger rejection from an indeterminate
+/// transport/timeout failure (`OutcomeUnknown`), where units MUST remain
+/// reserved until [`AssetLedgerPort::query_intent_status`] confirms finality.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "outcome")]
+pub enum LedgerApplyOutcome {
+    Applied { receipt: SupplyReceipt },
+    Rejected { rejection: LedgerRejection },
+    OutcomeUnknown { detail: String },
+}
+
+/// Authoritative status query returned by [`AssetLedgerPort::query_intent_status`].
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "status")]
+pub enum LedgerIntentStatus {
+    Applied { receipt: SupplyReceipt },
+    Rejected { rejection: LedgerRejection },
+    PendingOrUnknown { detail: String },
+}
+
 /// The boundary to the authoritative asset ledger (DeFMI). The implementation
 /// owns balances and ownership; this crate never reads them back.
 pub trait AssetLedgerPort {
-    fn apply_supply_intent(
-        &mut self,
-        intent: &SupplyIntent,
-    ) -> Result<SupplyReceipt, LedgerRejection>;
+    fn apply_supply_intent(&mut self, intent: &SupplyIntent) -> LedgerApplyOutcome;
+
+    fn query_intent_status(&self, intent_id: &Identifier) -> LedgerIntentStatus;
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "status")]
 pub enum IntentStatus {
     Pending,
-    Applied { receipt: SupplyReceipt },
-    Rejected { rejection: LedgerRejection },
+    /// Submitted to the ledger, but the final outcome is uncertain. Units stay
+    /// reserved (`pending_mint`/`pending_burn`) until `reconcile_intent`
+    /// observes an authoritative `Applied` or `Rejected` status.
+    OutcomeUnknown {
+        detail: String,
+    },
+    Applied {
+        receipt: SupplyReceipt,
+    },
+    Rejected {
+        rejection: LedgerRejection,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -651,10 +682,14 @@ impl TokenizationBook {
             created_at: now,
         };
         self.record_intent(intent.clone())?;
-        self.accounts
+        let account = self
+            .accounts
             .get_mut(&id_key(&request.issuance_id))
-            .expect("checked account")
-            .pending_mint += request.units;
+            .ok_or(TokenizationError::InvalidState)?;
+        account.pending_mint = account
+            .pending_mint
+            .checked_add(request.units)
+            .ok_or(TokenizationError::ArithmeticOverflow)?;
         Ok(intent)
     }
 
@@ -695,16 +730,108 @@ impl TokenizationBook {
             created_at: now,
         };
         self.record_intent(intent.clone())?;
-        self.accounts
+        let account = self
+            .accounts
             .get_mut(&id_key(&request.issuance_id))
-            .expect("checked account")
-            .pending_burn += request.units;
+            .ok_or(TokenizationError::InvalidState)?;
+        account.pending_burn = account
+            .pending_burn
+            .checked_add(request.units)
+            .ok_or(TokenizationError::ArithmeticOverflow)?;
         Ok(intent)
+    }
+
+    fn settle_applied(
+        &mut self,
+        key: &str,
+        account_key: &str,
+        intent_id: &Identifier,
+        change: &SupplyChange,
+        receipt: SupplyReceipt,
+    ) -> Result<SupplyReceipt, TokenizationError> {
+        if receipt.intent_id != *intent_id
+            || receipt.receipt_digest == ZERO
+            || !valid_time(receipt.finalized_at)
+        {
+            return Err(TokenizationError::InvalidReceipt);
+        }
+        let units = change.units();
+        let account = self
+            .accounts
+            .get_mut(account_key)
+            .ok_or(TokenizationError::InvalidState)?;
+        match change {
+            SupplyChange::Mint { .. } => {
+                let next_pending = account
+                    .pending_mint
+                    .checked_sub(units)
+                    .ok_or(TokenizationError::InvalidState)?;
+                let next_minted = account
+                    .minted
+                    .checked_add(units)
+                    .ok_or(TokenizationError::ArithmeticOverflow)?;
+                account.pending_mint = next_pending;
+                account.minted = next_minted;
+            }
+            SupplyChange::Burn { .. } => {
+                let next_pending = account
+                    .pending_burn
+                    .checked_sub(units)
+                    .ok_or(TokenizationError::InvalidState)?;
+                let next_burned = account
+                    .burned
+                    .checked_add(units)
+                    .ok_or(TokenizationError::ArithmeticOverflow)?;
+                account.pending_burn = next_pending;
+                account.burned = next_burned;
+            }
+        }
+        self.intents
+            .get_mut(key)
+            .ok_or(TokenizationError::InvalidState)?
+            .status = IntentStatus::Applied {
+            receipt: receipt.clone(),
+        };
+        Ok(receipt)
+    }
+
+    fn settle_rejected(
+        &mut self,
+        key: &str,
+        account_key: &str,
+        change: &SupplyChange,
+        rejection: LedgerRejection,
+    ) -> Result<(), TokenizationError> {
+        let units = change.units();
+        let account = self
+            .accounts
+            .get_mut(account_key)
+            .ok_or(TokenizationError::InvalidState)?;
+        match change {
+            SupplyChange::Mint { .. } => {
+                account.pending_mint = account
+                    .pending_mint
+                    .checked_sub(units)
+                    .ok_or(TokenizationError::InvalidState)?;
+            }
+            SupplyChange::Burn { .. } => {
+                account.pending_burn = account
+                    .pending_burn
+                    .checked_sub(units)
+                    .ok_or(TokenizationError::InvalidState)?;
+            }
+        }
+        self.intents
+            .get_mut(key)
+            .ok_or(TokenizationError::InvalidState)?
+            .status = IntentStatus::Rejected { rejection };
+        Ok(())
     }
 
     /// Hands a pending intent to the ledger and records what it returned.
     /// Re-submitting an applied intent returns its receipt without touching
-    /// the ledger again; a rejected intent releases the units it held.
+    /// the ledger again; an indeterminate `OutcomeUnknown` keeps units reserved
+    /// and reconciles via `query_intent_status` without blind resubmission.
     pub fn submit<P: AssetLedgerPort>(
         &mut self,
         intent_id: &Identifier,
@@ -719,50 +846,70 @@ impl TokenizationBook {
         match recorded.status {
             IntentStatus::Applied { receipt } => return Ok(receipt),
             IntentStatus::Rejected { .. } => return Err(TokenizationError::IntentRejected),
+            IntentStatus::OutcomeUnknown { .. } => return self.reconcile_intent(intent_id, ledger),
             IntentStatus::Pending => {}
         }
-        let units = recorded.intent.change.units();
         let account_key = id_key(&recorded.intent.issuance_id);
         match ledger.apply_supply_intent(&recorded.intent) {
-            Ok(receipt) => {
-                if receipt.intent_id != *intent_id
-                    || receipt.receipt_digest == ZERO
-                    || !valid_time(receipt.finalized_at)
-                {
-                    return Err(TokenizationError::InvalidReceipt);
-                }
-                let account = self
-                    .accounts
-                    .get_mut(&account_key)
-                    .expect("recorded account");
-                match recorded.intent.change {
-                    SupplyChange::Mint { .. } => {
-                        account.pending_mint -= units;
-                        account.minted += units;
-                    }
-                    SupplyChange::Burn { .. } => {
-                        account.pending_burn -= units;
-                        account.burned += units;
-                    }
-                }
-                self.intents.get_mut(&key).expect("recorded intent").status =
-                    IntentStatus::Applied {
-                        receipt: receipt.clone(),
-                    };
-                Ok(receipt)
-            }
-            Err(rejection) => {
-                let account = self
-                    .accounts
-                    .get_mut(&account_key)
-                    .expect("recorded account");
-                match recorded.intent.change {
-                    SupplyChange::Mint { .. } => account.pending_mint -= units,
-                    SupplyChange::Burn { .. } => account.pending_burn -= units,
-                }
-                self.intents.get_mut(&key).expect("recorded intent").status =
-                    IntentStatus::Rejected { rejection };
+            LedgerApplyOutcome::Applied { receipt } => self.settle_applied(
+                &key,
+                &account_key,
+                intent_id,
+                &recorded.intent.change,
+                receipt,
+            ),
+            LedgerApplyOutcome::Rejected { rejection } => {
+                self.settle_rejected(&key, &account_key, &recorded.intent.change, rejection)?;
                 Err(TokenizationError::IntentRejected)
+            }
+            LedgerApplyOutcome::OutcomeUnknown { detail } => {
+                self.intents
+                    .get_mut(&key)
+                    .ok_or(TokenizationError::InvalidState)?
+                    .status = IntentStatus::OutcomeUnknown { detail };
+                Err(TokenizationError::IntentOutcomeUnknown)
+            }
+        }
+    }
+
+    /// Queries the authoritative ledger to resolve a `Pending` or
+    /// `OutcomeUnknown` intent without resending it. Units stay reserved until
+    /// the ledger confirms either `Applied` or `Rejected`.
+    pub fn reconcile_intent<P: AssetLedgerPort>(
+        &mut self,
+        intent_id: &Identifier,
+        ledger: &P,
+    ) -> Result<SupplyReceipt, TokenizationError> {
+        let key = id_key(intent_id);
+        let recorded = self
+            .intents
+            .get(&key)
+            .ok_or(TokenizationError::UnknownIntent)?
+            .clone();
+        match recorded.status {
+            IntentStatus::Applied { receipt } => return Ok(receipt),
+            IntentStatus::Rejected { .. } => return Err(TokenizationError::IntentRejected),
+            IntentStatus::Pending | IntentStatus::OutcomeUnknown { .. } => {}
+        }
+        let account_key = id_key(&recorded.intent.issuance_id);
+        match ledger.query_intent_status(intent_id) {
+            LedgerIntentStatus::Applied { receipt } => self.settle_applied(
+                &key,
+                &account_key,
+                intent_id,
+                &recorded.intent.change,
+                receipt,
+            ),
+            LedgerIntentStatus::Rejected { rejection } => {
+                self.settle_rejected(&key, &account_key, &recorded.intent.change, rejection)?;
+                Err(TokenizationError::IntentRejected)
+            }
+            LedgerIntentStatus::PendingOrUnknown { detail } => {
+                self.intents
+                    .get_mut(&key)
+                    .ok_or(TokenizationError::InvalidState)?
+                    .status = IntentStatus::OutcomeUnknown { detail };
+                Err(TokenizationError::IntentOutcomeUnknown)
             }
         }
     }
@@ -792,7 +939,7 @@ impl TokenizationBook {
         self.consume_operation(&operation_id)?;
         self.token_series
             .get_mut(&id_key(token_series_id))
-            .expect("checked series")
+            .ok_or(TokenizationError::InvalidState)?
             .status = status;
         Ok(())
     }
@@ -859,11 +1006,17 @@ impl TokenizationBook {
                 .ok_or(TokenizationError::InvalidState)?;
             let units = recorded.intent.change.units();
             match (&recorded.intent.change, &recorded.status) {
-                (SupplyChange::Mint { .. }, IntentStatus::Pending) => account.pending_mint += units,
+                (
+                    SupplyChange::Mint { .. },
+                    IntentStatus::Pending | IntentStatus::OutcomeUnknown { .. },
+                ) => account.pending_mint += units,
                 (SupplyChange::Mint { .. }, IntentStatus::Applied { .. }) => {
                     account.minted += units
                 }
-                (SupplyChange::Burn { .. }, IntentStatus::Pending) => account.pending_burn += units,
+                (
+                    SupplyChange::Burn { .. },
+                    IntentStatus::Pending | IntentStatus::OutcomeUnknown { .. },
+                ) => account.pending_burn += units,
                 (SupplyChange::Burn { .. }, IntentStatus::Applied { .. }) => {
                     account.burned += units
                 }
@@ -995,6 +1148,8 @@ pub enum TokenizationError {
     UnknownIntent,
     #[error("ledger rejected the supply intent")]
     IntentRejected,
+    #[error("ledger outcome for the supply intent is unknown; reconcile before retrying")]
+    IntentOutcomeUnknown,
     #[error("ledger receipt does not describe the intent")]
     InvalidReceipt,
     #[error("artifact is outside its validity window")]
@@ -1109,26 +1264,77 @@ mod tests {
     struct Ledger {
         sequence: u64,
         reject: bool,
+        unknown_on_submit: bool,
+        applied_receipts: BTreeMap<Identifier, SupplyReceipt>,
+        rejected_intents: BTreeMap<Identifier, LedgerRejection>,
+        submit_calls: usize,
+    }
+
+    impl Ledger {
+        fn new(reject: bool) -> Self {
+            Self {
+                sequence: 0,
+                reject,
+                unknown_on_submit: false,
+                applied_receipts: BTreeMap::new(),
+                rejected_intents: BTreeMap::new(),
+                submit_calls: 0,
+            }
+        }
     }
 
     impl AssetLedgerPort for Ledger {
-        fn apply_supply_intent(
-            &mut self,
-            intent: &SupplyIntent,
-        ) -> Result<SupplyReceipt, LedgerRejection> {
+        fn apply_supply_intent(&mut self, intent: &SupplyIntent) -> LedgerApplyOutcome {
+            self.submit_calls += 1;
+            if self.unknown_on_submit {
+                // Simulate a transport timeout after the ledger actually applied the intent.
+                self.sequence += 1;
+                let receipt = SupplyReceipt {
+                    intent_id: intent.intent_id,
+                    receipt_digest: intent.statement().unwrap(),
+                    ledger_sequence: self.sequence,
+                    finalized_at: 60,
+                };
+                self.applied_receipts.insert(intent.intent_id, receipt);
+                return LedgerApplyOutcome::OutcomeUnknown {
+                    detail: "transport timeout after dispatch".into(),
+                };
+            }
             if self.reject {
-                return Err(LedgerRejection {
+                let rejection = LedgerRejection {
                     reason_digest: id(1),
                     rejected_at: 60,
-                });
+                };
+                self.rejected_intents
+                    .insert(intent.intent_id, rejection.clone());
+                return LedgerApplyOutcome::Rejected { rejection };
             }
             self.sequence += 1;
-            Ok(SupplyReceipt {
+            let receipt = SupplyReceipt {
                 intent_id: intent.intent_id,
                 receipt_digest: intent.statement().unwrap(),
                 ledger_sequence: self.sequence,
                 finalized_at: 60,
-            })
+            };
+            self.applied_receipts
+                .insert(intent.intent_id, receipt.clone());
+            LedgerApplyOutcome::Applied { receipt }
+        }
+
+        fn query_intent_status(&self, intent_id: &Identifier) -> LedgerIntentStatus {
+            if let Some(receipt) = self.applied_receipts.get(intent_id) {
+                return LedgerIntentStatus::Applied {
+                    receipt: receipt.clone(),
+                };
+            }
+            if let Some(rejection) = self.rejected_intents.get(intent_id) {
+                return LedgerIntentStatus::Rejected {
+                    rejection: rejection.clone(),
+                };
+            }
+            LedgerIntentStatus::PendingOrUnknown {
+                detail: "not yet observed on ledger".into(),
+            }
         }
     }
 
@@ -1241,10 +1447,7 @@ mod tests {
     #[test]
     fn supply_never_exceeds_the_bound_authorization_even_while_pending() {
         let mut book = book_with_authorization(100);
-        let mut ledger = Ledger {
-            sequence: 0,
-            reject: false,
-        };
+        let mut ledger = Ledger::new(false);
         let first = book.mint(mint(1, 60), 55).unwrap();
         assert_eq!(
             book.mint(mint(2, 41), 55),
@@ -1268,10 +1471,7 @@ mod tests {
     fn a_rejected_intent_releases_its_units() {
         let mut book = book_with_authorization(100);
         let intent = book.mint(mint(1, 100), 55).unwrap();
-        let mut ledger = Ledger {
-            sequence: 0,
-            reject: true,
-        };
+        let mut ledger = Ledger::new(true);
         assert_eq!(
             book.submit(&intent.intent_id, &mut ledger),
             Err(TokenizationError::IntentRejected)
@@ -1282,12 +1482,41 @@ mod tests {
     }
 
     #[test]
+    fn outcome_unknown_keeps_units_reserved_and_reconciles_without_double_mint() {
+        let mut book = book_with_authorization(100);
+        let intent = book.mint(mint(1, 100), 55).unwrap();
+        let mut ledger = Ledger::new(false);
+        ledger.unknown_on_submit = true;
+
+        // First submit returns OutcomeUnknown -> units MUST stay reserved!
+        assert_eq!(
+            book.submit(&intent.intent_id, &mut ledger),
+            Err(TokenizationError::IntentOutcomeUnknown)
+        );
+        assert_eq!(book.account(&id(91)).unwrap().pending_mint, 100);
+        assert_eq!(book.account(&id(91)).unwrap().minted, 0);
+        assert_eq!(
+            book.mint(mint(2, 1), 56),
+            Err(TokenizationError::SupplyExceedsAuthorization)
+        );
+        assert!(book.validate().is_ok());
+
+        // Calling submit() again MUST query status instead of resending!
+        let receipt = book.submit(&intent.intent_id, &mut ledger).unwrap();
+        assert_eq!(
+            ledger.submit_calls, 1,
+            "must never double-submit unknown intent"
+        );
+        assert_eq!(receipt.intent_id, intent.intent_id);
+        assert_eq!(book.account(&id(91)).unwrap().pending_mint, 0);
+        assert_eq!(book.account(&id(91)).unwrap().minted, 100);
+        assert!(book.validate().is_ok());
+    }
+
+    #[test]
     fn burns_follow_the_redemption_conditions_and_the_minted_supply() {
         let mut book = book_with_authorization(100);
-        let mut ledger = Ledger {
-            sequence: 0,
-            reject: false,
-        };
+        let mut ledger = Ledger::new(false);
         let minted = book.mint(mint(1, 100), 55).unwrap();
         book.submit(&minted.intent_id, &mut ledger).unwrap();
         let burn = |intent: u8, units: u64, reason: BurnReason| BurnRequest {
@@ -1372,10 +1601,7 @@ mod tests {
     #[test]
     fn the_book_keeps_no_record_keyed_by_a_holder() {
         let mut book = book_with_authorization(100);
-        let mut ledger = Ledger {
-            sequence: 0,
-            reject: false,
-        };
+        let mut ledger = Ledger::new(false);
         let mut to_b = mint(2, 40);
         to_b.recipient_commitment = id(201);
         for request in [mint(1, 60), to_b] {

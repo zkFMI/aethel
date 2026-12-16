@@ -184,17 +184,17 @@ pub fn draw_and_report(
     let draw_report = draw::run(
         ClaimInputs {
             net,
-            issuance: &issuance,
-            guarantee: &guarantee,
+            issuance,
+            guarantee,
             coverage,
-            default_attestation: &default,
-            assessment: &assessment,
+            default_attestation: default,
+            assessment,
             series: &series.series,
-            verifier: &verifier,
-            frost_keys: &frost_keys,
-            frost_public: &frost_public,
+            verifier,
+            frost_keys,
+            frost_public,
             holding: Holding::issued(notes, 0),
-            service_terms: &service_terms,
+            service_terms,
             installment: Installment {
                 due,
                 paid: first_receipt,
@@ -202,8 +202,8 @@ pub fn draw_and_report(
             },
             claim: Opened::new(shortfall.value, 86),
             recipient_handle: creditor_account.handle,
-            recovery_wallet: &guarantor_recovery_wallet,
-            recovery_slot: &recovery_slot,
+            recovery_wallet: guarantor_recovery_wallet,
+            recovery_slot,
             seeds: FIRST_CLAIM,
         },
         ClaimCash {
@@ -215,7 +215,7 @@ pub fn draw_and_report(
                 funds: creditor_funds,
             },
         },
-        &evidence_dir,
+        evidence_dir,
     );
     assert_eq!(draw_report["status"], "passed");
 

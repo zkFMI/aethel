@@ -38,6 +38,7 @@ pub fn defmi_rail_id() -> RailId {
 }
 
 /// What a DeFMI settlement witness is for each book transition.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum DefmiWitness {
     /// A verified streaming-receivable zkPI (issuance, claim).

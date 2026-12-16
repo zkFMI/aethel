@@ -145,7 +145,7 @@ pub fn issue_receivable(
     // The stream's eligible balance is the amount due.
     let eligible_left = due.minus(pledged);
     let eligibility_remaining = threshold_range(
-        &pedersen,
+        pedersen,
         eligible_left.value,
         eligible_left.blinding,
         verifier.amount_bits as usize,
@@ -153,14 +153,14 @@ pub fn issue_receivable(
     );
     let relation_proof_digest = eligibility_relation_digest(&eligibility_remaining);
     let amount_range = threshold_range(
-        &pedersen,
+        pedersen,
         face_value,
         face_blinding,
         verifier.amount_bits as usize,
         AMOUNT_RANGE_CONTEXT,
     );
     let price_range = threshold_range(
-        &pedersen,
+        pedersen,
         coverage.value,
         coverage.blinding,
         verifier.price_bits as usize,
@@ -169,7 +169,7 @@ pub fn issue_receivable(
     let payer_handle = RistrettoPoint::mul_base(&Scalar::from(0x80u64));
     let note_owner_handle = issued_note.wallet.address.spend;
     let partial = PartialInstruction::from_threshold_ranges(
-        &pedersen,
+        pedersen,
         &Bounds {
             amount_bits: verifier.amount_bits as usize,
             price_bits: verifier.price_bits as usize,
@@ -191,7 +191,7 @@ pub fn issue_receivable(
     .unwrap();
     let partial_digest = partial.digest_for(DEFAULT_DOMAIN);
     let base_instruction = partial.sealed_hybrid(
-        frost_sign(&frost_keys, &frost_public, &partial_digest),
+        frost_sign(frost_keys, frost_public, &partial_digest),
         zkfmi_crypto::test_support::approve(&verifier.pq_committee, &partial_digest, 100),
     );
     let issuance = ReceivableIssuance {
@@ -261,7 +261,7 @@ pub fn issue_receivable(
         instruction: base_instruction,
         context,
         eligibility_remaining: Some(eligibility_remaining),
-        authorization: frost_sign(&frost_keys, &frost_public, &authorization_digest),
+        authorization: frost_sign(frost_keys, frost_public, &authorization_digest),
     });
     let zkpi_digest: [u8; 32] = Sha256::digest(&zkpi).into();
     let mut issuance = issuance;
@@ -269,8 +269,8 @@ pub fn issue_receivable(
     issuance.evidence.settlement_digest = zkpi_digest;
     let issuance_receipt = submit(
         client,
-        &authorizer,
-        &keys,
+        authorizer,
+        keys,
         "defmivm.issueAethelReceivable",
         json!({"request":wire(&issuance),"zkpi":BASE64.encode(&zkpi)}),
         issuance.statement().unwrap(),

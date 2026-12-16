@@ -63,8 +63,8 @@ pub fn register_stream(
     };
     let guarantor_receipt = submit(
         client,
-        &authorizer,
-        &keys,
+        authorizer,
+        keys,
         "defmivm.issueGuarantor",
         json!({"guarantor":{"guarantorID":hex::encode(guarantor.guarantor_id),"kind":"credit_provider",
           "name":guarantor.name,"publicKey":hex::encode(guarantor.public_key),
@@ -72,7 +72,7 @@ pub fn register_stream(
         guarantor.statement().unwrap(),
         false,
     );
-    let artifact_key = provider_fixture::key_record(&quote_signer, participant_id, 1);
+    let artifact_key = provider_fixture::key_record(quote_signer, participant_id, 1);
     let provider = RegisterProvider {
         operation_id: id(0x4d),
         provider: ProviderDefinition {
@@ -102,8 +102,8 @@ pub fn register_stream(
     };
     let provider_receipt = submit(
         client,
-        &authorizer,
-        &keys,
+        authorizer,
+        keys,
         "defmivm.issueAethelProvider",
         json!({"request":wire(&provider)}),
         provider.statement().unwrap(),
@@ -155,14 +155,14 @@ pub fn register_stream(
     };
     sign_artifact(
         &mut stream,
-        &provider_fixture::signer(&quote_signer),
+        &provider_fixture::signer(quote_signer),
         &artifact_key,
     )
     .unwrap();
     let stream_receipt = submit(
         client,
-        &authorizer,
-        &keys,
+        authorizer,
+        keys,
         "defmivm.issueAethelStream",
         json!({"request":wire(&stream)}),
         stream.statement().unwrap(),

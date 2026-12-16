@@ -95,6 +95,9 @@ impl Record {
         }
         match value.get("status").and_then(Value::as_str) {
             Some("accepted") => {
+                if value.get("receiptAvailable").and_then(Value::as_bool) == Some(false) {
+                    return Ok(());
+                }
                 let receipt = AcceptedTransition::parse(value)?;
                 receipt.block_id.parse::<Id>()?;
                 let envelope = TransactionEnvelope::decode(self.transaction.as_bytes())?;
@@ -284,24 +287,50 @@ impl Outbox {
         }
         let receipt = client.call("defmivm.txStatus", json!({"txID": tx_id}))?;
         record.check_receipt(&receipt)?;
-        let status = receipt["status"].as_str().expect("validated status");
+        let status = receipt["status"]
+            .as_str()
+            .ok_or("missing validated transaction status")?;
+        let new_without_receipt =
+            status == "accepted" && receipt.get("receiptAvailable") == Some(&Value::Bool(false));
+        let mut preserve_previous_full_receipt = false;
         if let Delivery::Observed { receipt: previous } = &record.delivery {
-            if previous["status"] == "accepted" && previous != &receipt {
-                return Err(
-                    "endpoint contradicts a previously accepted receipt; no resend performed"
-                        .into(),
-                );
+            if previous["status"] == "accepted" {
+                let prev_without_receipt =
+                    previous.get("receiptAvailable") == Some(&Value::Bool(false));
+                if status != "accepted" {
+                    return Err(
+                        "endpoint contradicts a previously accepted receipt; no resend performed"
+                            .into(),
+                    );
+                }
+                if !prev_without_receipt && new_without_receipt {
+                    // Do not downgrade a previously verified archival receipt to a pruned response.
+                    preserve_previous_full_receipt = true;
+                } else if !prev_without_receipt && !new_without_receipt && previous != &receipt {
+                    return Err(
+                        "endpoint contradicts a previously accepted receipt; no resend performed"
+                            .into(),
+                    );
+                }
             }
         }
         if status == "rejected" {
             record.last_rejection = Some(receipt.clone());
         }
-        record.delivery = Delivery::Observed {
-            receipt: receipt.clone(),
-        };
+        if !preserve_previous_full_receipt {
+            record.delivery = Delivery::Observed {
+                receipt: receipt.clone(),
+            };
+        }
         self.save(&record)?;
-        let may_submit = (status == "unknown" && send_unknown && record.last_rejection.is_none())
-            || (matches!(status, "unknown" | "rejected") && retry_rejected);
+        let already_accepted = status == "accepted"
+            || matches!(
+                &record.delivery,
+                Delivery::Observed { receipt } if receipt["status"] == "accepted"
+            );
+        let may_submit = !already_accepted
+            && ((status == "unknown" && send_unknown && record.last_rejection.is_none())
+                || (matches!(status, "unknown" | "rejected") && retry_rejected));
         if may_submit {
             record.submission_attempts = record
                 .submission_attempts
@@ -514,6 +543,83 @@ mod tests {
             matches!(recovered.delivery, Delivery::Observed { ref receipt } if receipt["status"] == "accepted")
         );
         assert_eq!(*sent.lock().unwrap(), 1);
+        drop(outbox);
+        fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn accepted_without_receipt_never_reissues_and_upgrades_from_archival_node() {
+        let (path, outbox) = store();
+        let record = queue(&outbox);
+        let full_accepted = receipt(&record);
+        let tx_id = record.tx_id.clone();
+        let stage = Arc::new(Mutex::new(0usize));
+        let sent = Arc::new(Mutex::new(0usize));
+        let stage_bg = stage.clone();
+        let sent_bg = sent.clone();
+        let client = AvalancheRpcClient::with_transport(
+            "http://127.0.0.1:1",
+            Duration::from_secs(1),
+            true,
+            move |bytes, _| {
+                let request: Value = serde_json::from_slice(bytes).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "defmivm.network" => serde_json::to_value(network()).unwrap(),
+                    "defmivm.txStatus" => {
+                        let mut step = stage_bg.lock().unwrap();
+                        let current = *step;
+                        *step += 1;
+                        match current {
+                            0 => {
+                                json!({"status":"accepted", "txID":tx_id, "receiptAvailable":false})
+                            }
+                            1 => full_accepted.clone(),
+                            2 => {
+                                json!({"status":"accepted", "txID":tx_id, "receiptAvailable":false})
+                            }
+                            _ => json!({"status":"unknown", "txID":tx_id}),
+                        }
+                    }
+                    "defmivm.issueApplication" => {
+                        *sent_bg.lock().unwrap() += 1;
+                        json!({"txID":tx_id})
+                    }
+                    _ => panic!("unexpected request"),
+                };
+                Ok(serde_json::to_vec(&json!({"id":request["id"],"result":result})).unwrap())
+            },
+        )
+        .unwrap();
+
+        // 1. Pruned node returns accepted without receipt -> recorded, NEVER submitted.
+        let pruned = outbox.reconcile(&client, &record.tx_id, true).unwrap();
+        assert_eq!(pruned.submission_attempts, 0);
+        assert!(matches!(
+            pruned.delivery,
+            Delivery::Observed { ref receipt }
+                if receipt["status"] == "accepted" && receipt["receiptAvailable"] == false
+        ));
+
+        // 2. Archival node supplies full receipt -> upgrades cleanly without resubmitting.
+        let upgraded = outbox.reconcile(&client, &record.tx_id, true).unwrap();
+        assert_eq!(upgraded.submission_attempts, 0);
+        assert!(matches!(
+            upgraded.delivery,
+            Delivery::Observed { ref receipt }
+                if receipt["status"] == "accepted" && receipt.get("blockID").is_some()
+        ));
+
+        // 3. Subsequent pruned-node reply preserves the richer archival receipt.
+        let preserved = outbox.reconcile(&client, &record.tx_id, true).unwrap();
+        assert_eq!(preserved.delivery, upgraded.delivery);
+
+        // 4. Subsequent unknown reply contradicts accepted state -> fails closed without resend.
+        assert!(outbox
+            .reconcile(&client, &record.tx_id, true)
+            .unwrap_err()
+            .contains("contradicts"));
+        assert_eq!(*sent.lock().unwrap(), 0);
+
         drop(outbox);
         fs::remove_dir_all(path).unwrap();
     }

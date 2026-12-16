@@ -81,16 +81,16 @@ pub fn clear_facility(
         4_102_444_800,
         provider_id,
         participant_id,
-        &quote_signer,
+        quote_signer,
         provider_id,
         provider_id,
         participant_id,
         id(0x74),
         id(0x75),
         clearing_kyb,
-        &capital_locked_output,
+        capital_locked_output,
         cash_note_fixtures.notes[0].opening.value as u128,
-        &member_locked_output,
+        member_locked_output,
         cash_note_fixtures.notes[1].opening.value as u128,
         facility_id,
         cash_asset_id,
@@ -132,8 +132,8 @@ pub fn clear_facility(
     };
     let verifier_receipt = submit(
         client,
-        &authorizer,
-        &keys,
+        authorizer,
+        keys,
         "defmivm.issueSettlementVerifier",
         json!({"config":verifier_wire(&verifier)}),
         verifier.statement().unwrap(),
@@ -247,14 +247,14 @@ pub fn record_guarantee(
     };
     sign_artifact(
         &mut guarantee,
-        &provider_fixture::signer(&quote_signer),
+        &provider_fixture::signer(quote_signer),
         &streamed.artifact_key,
     )
     .unwrap();
     let guarantee_receipt = submit(
         client,
-        &authorizer,
-        &keys,
+        authorizer,
+        keys,
         "defmivm.issueAethelGuarantee",
         json!({"request":wire(&guarantee)}),
         guarantee.statement().unwrap(),

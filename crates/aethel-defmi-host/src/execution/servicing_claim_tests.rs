@@ -177,6 +177,7 @@ pub(super) fn assess(
         .unwrap()
         .clone()
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn claim(
     state: &mut State,
     auth: &QuorumAuthorizer,

@@ -41,6 +41,7 @@ impl CsdNoteFixtureSet {
 ///
 /// `proof_digests` must come from the caller's CSD test evidence, one per
 /// amount. The helper does not invent or persist issuance provenance.
+#[allow(clippy::too_many_arguments)]
 pub fn issue_notes<R: RngCore + CryptoRng>(
     asset_id: [u8; 32],
     issuer_id: [u8; 32],
@@ -58,7 +59,7 @@ pub fn issue_notes<R: RngCore + CryptoRng>(
         || values.is_empty()
         || values.len() != proof_digests.len()
         || ![8, 16, 32, 64].contains(&amount_bits)
-        || proof_digests.iter().any(|digest| *digest == [0; 32])
+        || proof_digests.contains(&[0; 32])
     {
         return Err("CSD note fixture dimensions or identifiers are invalid".into());
     }

@@ -473,7 +473,7 @@ fn fresh_id<R: RngCore + CryptoRng>(rng: &mut R) -> [u8; 32] {
 }
 
 fn require_nonzero(values: &[[u8; 32]]) -> Result<(), String> {
-    if values.iter().any(|value| *value == [0; 32]) {
+    if values.contains(&[0; 32]) {
         return Err("DeCCP setup contains an all-zero identifier or commitment".into());
     }
     Ok(())

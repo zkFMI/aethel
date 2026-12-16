@@ -170,7 +170,7 @@ pub(crate) fn verify_chain(
         let same_key = spend.ring.iter().filter(|member| {
             ledger
                 .notes
-                .get(&id_key(*member))
+                .get(&id_key(member))
                 .is_none_or(|note| note.one_time == prev.one_time)
         });
         if same_key.count() != 1 {

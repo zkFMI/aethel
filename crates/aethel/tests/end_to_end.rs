@@ -16,7 +16,7 @@ use aethel::obligation_wallet::PaymentKey;
 use aethel::prelude::*;
 use aethel::protocol::{SettlementRail, SubjectKind};
 use aethel::servicing::DueInstallment;
-use aethel::tokenization::{LedgerRejection, RedemptionCondition, SupplyChange, TokenSeriesStatus};
+use aethel::tokenization::{RedemptionCondition, SupplyChange, TokenSeriesStatus};
 use aethel::types::id_key;
 use aethel_rail_attested::{
     sign, AttestedRail, Operator, OperatorStatus, RegisterOperator, SettledAction,
@@ -141,16 +141,14 @@ fn series() -> ReceivableSeries {
 struct DefmiLedger {
     balances: BTreeMap<(String, String), u64>,
     sequence: u64,
-    applied: BTreeSet<String>,
+    applied: BTreeMap<String, SupplyReceipt>,
 }
 
 impl AssetLedgerPort for DefmiLedger {
-    fn apply_supply_intent(
-        &mut self,
-        intent: &SupplyIntent,
-    ) -> Result<SupplyReceipt, LedgerRejection> {
+    fn apply_supply_intent(&mut self, intent: &SupplyIntent) -> LedgerApplyOutcome {
+        let key = id_key(&intent.intent_id);
         assert!(
-            self.applied.insert(id_key(&intent.intent_id)),
+            !self.applied.contains_key(&key),
             "the ledger must never see the same intent twice"
         );
         let asset = id_key(&intent.receivable_asset_id);
@@ -178,12 +176,25 @@ impl AssetLedgerPort for DefmiLedger {
             }
         }
         self.sequence += 1;
-        Ok(SupplyReceipt {
+        let receipt = SupplyReceipt {
             intent_id: intent.intent_id,
             receipt_digest: intent.statement().unwrap(),
             ledger_sequence: self.sequence,
             finalized_at: 60,
-        })
+        };
+        self.applied.insert(key, receipt.clone());
+        LedgerApplyOutcome::Applied { receipt }
+    }
+
+    fn query_intent_status(&self, intent_id: &Identifier) -> LedgerIntentStatus {
+        match self.applied.get(&id_key(intent_id)) {
+            Some(receipt) => LedgerIntentStatus::Applied {
+                receipt: receipt.clone(),
+            },
+            None => LedgerIntentStatus::PendingOrUnknown {
+                detail: "intent not applied".into(),
+            },
+        }
     }
 }
 

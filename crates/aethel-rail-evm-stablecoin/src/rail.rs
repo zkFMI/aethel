@@ -220,20 +220,20 @@ impl<'a> EvmStablecoinRail<'a> {
     pub fn pending_book_reconciliations(&self) -> Vec<(Commitment, &EvmActionAttestation)> {
         self.applied_actions
             .iter()
-            .filter_map(|(k, att)| {
+            .filter(|(k, _)| {
                 matches!(
-                    self.sync_status.get(k),
+                    self.sync_status.get(*k),
                     Some(SettlementSyncStatus::AppliedToRailPendingBook)
                 )
-                .then(|| {
-                    let digest = match att.action {
-                        EvmSettledAction::Release { .. } => att.statement().unwrap_or(ZERO),
-                        EvmSettledAction::Issue { .. } | EvmSettledAction::Claim { .. } => {
-                            att.evm_receipt_digest
-                        }
-                    };
-                    (digest, att)
-                })
+            })
+            .map(|(_, att)| {
+                let digest = match att.action {
+                    EvmSettledAction::Release { .. } => att.statement().unwrap_or(ZERO),
+                    EvmSettledAction::Issue { .. } | EvmSettledAction::Claim { .. } => {
+                        att.evm_receipt_digest
+                    }
+                };
+                (digest, att)
             })
             .collect()
     }

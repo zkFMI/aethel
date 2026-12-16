@@ -214,7 +214,7 @@ impl AethelBook {
         let provider = self
             .providers
             .get_mut(&id_key(&request.provider_id))
-            .expect("checked provider");
+            .ok_or(AethelError::UnknownProvider)?;
         provider.status = request.status;
         provider.sequence = provider
             .sequence
@@ -273,7 +273,10 @@ impl AethelBook {
         {
             return Err(AethelError::InvalidStreamTransition);
         }
-        self.streams.get_mut(&key).expect("checked stream").state = request.after_state;
+        self.streams
+            .get_mut(&key)
+            .ok_or(AethelError::UnknownStream)?
+            .state = request.after_state;
         self.consume_operation(&request.operation_id)?;
         Ok(statement)
     }
@@ -536,7 +539,7 @@ impl AethelBook {
         .map_err(|error| AethelError::Rail(error.to_string()))?;
         self.guarantees
             .get_mut(&key)
-            .expect("checked guarantee")
+            .ok_or(AethelError::UnknownGuarantee)?
             .status = GuaranteeStatus::Released;
         self.guarantee_releases.insert(key, release.clone());
         self.consume_operation(&release.operation_id)?;
@@ -707,20 +710,20 @@ impl AethelBook {
         .map_err(|error| AethelError::Rail(error.to_string()))?;
         self.streams
             .get_mut(&stream_key)
-            .expect("checked stream")
+            .ok_or(AethelError::UnknownStream)?
             .state = next_state;
         if let Some(guarantee_id) = issuance.guarantee_id {
             let guarantee = self
                 .guarantees
                 .get_mut(&id_key(&guarantee_id))
-                .expect("validated guarantee");
+                .ok_or(AethelError::UnknownGuarantee)?;
             guarantee.status = GuaranteeStatus::Bound;
             guarantee.bound_issuance_id = Some(issuance.issuance_id);
         }
         if let Some(quote_id) = issuance.funding_quote_id {
             self.funding_quotes
                 .get_mut(&id_key(&quote_id))
-                .expect("validated funding quote")
+                .ok_or(AethelError::UnknownFundingQuote)?
                 .bound_issuance_id = Some(issuance.issuance_id);
         }
         self.used_allocation_nullifiers
@@ -831,7 +834,7 @@ impl AethelBook {
         .map_err(|error| AethelError::Rail(error.to_string()))?;
         self.guarantees
             .get_mut(&id_key(&claim.guarantee_id))
-            .expect("checked guarantee")
+            .ok_or(AethelError::UnknownGuarantee)?
             .status = GuaranteeStatus::Claimed;
         self.guarantee_claims
             .insert(id_key(&claim.claim_id), claim.clone());

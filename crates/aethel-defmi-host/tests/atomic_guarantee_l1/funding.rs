@@ -94,20 +94,20 @@ pub fn fund_guarantee(
         coverage.blinding,
     )
     .unwrap();
-    let funding_owner_signature = frost_sign(&owner_keys, &owner_public, &funding_consent)
+    let funding_owner_signature = frost_sign(owner_keys, owner_public, &funding_consent)
         .serialize()
         .unwrap();
     let funding_provider_signature = sign_provider_statement(
-        &provider_fixture::signer(&quote_signer),
-        &artifact_key,
+        &provider_fixture::signer(quote_signer),
+        artifact_key,
         &provider_id,
         &funding_consent,
     )
     .unwrap();
     let funding_receipt = submit(
         client,
-        &authorizer,
-        &keys,
+        authorizer,
+        keys,
         "defmivm.issueAethelGuaranteeFunding",
         json!({
             "request":wire(&funding),

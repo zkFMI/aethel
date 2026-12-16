@@ -18,7 +18,9 @@ aethel-obligation-wallet = { workspace = true, features = ["hybrid"] }
 aethel-deccp = { path = "../aethel-deccp" }
 aethel-dekyx = { path = "../aethel-dekyx" }
 aethel-zkpi = { path = "../aethel-zkpi" }
+aethel-rail-evm-stablecoin.workspace = true
 deccp-core.workspace = true
+deccp-evm-settlement.workspace = true
 dekyx-core.workspace = true
 defmi-avalanche-vm.workspace = true
 defmi.workspace = true

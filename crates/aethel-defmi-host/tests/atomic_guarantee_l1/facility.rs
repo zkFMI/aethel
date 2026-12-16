@@ -107,8 +107,8 @@ pub fn open_facility(
     };
     let series_receipt = submit(
         client,
-        &authorizer,
-        &keys,
+        authorizer,
+        keys,
         "defmivm.issueAethelSeries",
         json!({"request":wire(&series)}),
         series.statement().unwrap(),
@@ -140,15 +140,15 @@ pub fn open_facility(
     };
     let pq_signer = zkfmi_crypto::test_support::entity_pq_signer(&quote_signer.to_bytes());
     grant.guarantor_signature = defmi::facility::sign_guarantor_message(
-        &quote_signer,
+        quote_signer,
         &pq_signer,
         &grant.guarantor_message().unwrap(),
     )
     .unwrap();
     let grant_receipt = submit(
         client,
-        &authorizer,
-        &keys,
+        authorizer,
+        keys,
         "defmivm.issueCreditGrant",
         json!({"grant":{
         "operationID":hex::encode(grant.operation_id),"facilityID":hex::encode(grant.facility_id),
@@ -190,8 +190,8 @@ pub fn open_facility(
         };
         let receipt = submit(
             client,
-            &authorizer,
-            &keys,
+            authorizer,
+            keys,
             "defmivm.issueCreditTransition",
             json!({"transition":{
             "operationID":hex::encode(hold.operation_id),"facilityID":hex::encode(hold.facility_id),"holdID":hex::encode(hold.hold_id),

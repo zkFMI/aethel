@@ -45,8 +45,8 @@ pub fn register(net: &Network) -> Registered {
     };
     let registry_receipt = submit(
         client,
-        &authorizer,
-        &keys,
+        authorizer,
+        keys,
         "defmivm.issueParticipantRegistry",
         json!({"configuration":{
             "operationID":hex::encode(registry.operation_id),
@@ -118,8 +118,8 @@ pub fn register(net: &Network) -> Registered {
     }
     let participant_receipt = submit(
         client,
-        &authorizer,
-        &keys,
+        authorizer,
+        keys,
         "defmivm.issueParticipant",
         json!({"registration":{
             "operationID":hex::encode(participant.operation_id),
@@ -139,8 +139,8 @@ pub fn register(net: &Network) -> Registered {
     };
     let cash_asset_receipt = submit(
         client,
-        &authorizer,
-        &keys,
+        authorizer,
+        keys,
         "defmivm.issueAsset",
         json!({"asset":{"assetID":hex::encode(cash_asset.asset_id),"code":cash_asset.code,"kind":"cash","decimals":cash_asset.decimals,"termsDigest":hex::encode(cash_asset.terms_digest)}}),
         cash_asset.statement().unwrap(),
@@ -156,8 +156,8 @@ pub fn register(net: &Network) -> Registered {
     };
     let receivable_asset_receipt = submit(
         client,
-        &authorizer,
-        &keys,
+        authorizer,
+        keys,
         "defmivm.issueAsset",
         json!({"asset":{"assetID":hex::encode(receivable_asset.asset_id),"code":receivable_asset.code,"kind":"security","decimals":receivable_asset.decimals,"termsDigest":hex::encode(receivable_asset.terms_digest)}}),
         receivable_asset.statement().unwrap(),
